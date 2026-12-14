@@ -33,6 +33,11 @@ def load_cases(manifest):
         expected = {**manifest['expectation_defaults'], **annotation}
         ancestry = expected.pop('ancestry_complete')
         proof = expected.pop('strict_manifest', None)
+        if manifest['schema'] == 6 and 'matches' not in annotation:
+            if expected['status'] == 'original_reachable':
+                expected['matches'] = [raw['candidate']]
+            elif proof is not None:
+                expected['matches'] = [change['oid'] for change in proof['matches']]
         expected.update(identity=identity, coverage=dict(target=window['target'], start=window['start'],
             limit=manifest['history_limit'], checked=len(window['history']), complete=True, ancestry_complete=ancestry),
             strict_manifest=None if proof is None else dict(version=proof['version'],
@@ -96,7 +101,7 @@ def main(argv=None):
         parser.error('output must not already exist (historical evidence is immutable)')
     raw = args.manifest.read_bytes()
     manifest = json.loads(raw)
-    if manifest.get('schema') not in (4, 5) or manifest.get('oracle_version') != 'raw-git-full-bytes-v1':
+    if manifest.get('schema') not in (4, 5, 6) or manifest.get('oracle_version') != 'raw-git-full-bytes-v1':
         parser.error('frozen independent raw-Git expectations are required')
     before = source_identity()
     repositories = {name: Repository(args.cache_root / policy['cache'], timeout=90,

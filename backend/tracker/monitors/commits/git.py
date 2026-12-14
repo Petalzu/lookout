@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 import time
 from datetime import UTC, datetime
+from io import BytesIO
+from itertools import batched
 from pathlib import Path
 
 from tracker.monitors.commits.model import https_url, oid
@@ -189,6 +191,77 @@ class Repository:
             raise GitError('commit_limit')
         return [oid(value) for value in result]
 
+    def read_commits(self, values):
+        """Amortize process startup while retaining per-object limits and the bounded cache."""
+        for chunk in batched(values, 128):
+            # Pin hits in this chunk before inserting misses can evict them.
+            hits = {value: self._commit_cache[value] for value in chunk if value in self._commit_cache}
+            missing = [oid(value) for value in chunk if value not in hits]
+            if len(missing) > 1:
+                try:
+                    self._prefetch(missing)
+                except GitError as error:
+                    # Combined IO may overflow even though every single read fits.
+                    if error.code not in ('input_limit', 'output_limit'):
+                        raise
+            for value in chunk:
+                if self.deadline is not None and time.monotonic() >= self.deadline:
+                    raise GitError('batch_timeout')
+                yield hits.get(value) or self.read_commit(value)
+
+    def _prefetch(self, values):
+        def batch(ids, *args):
+            code, output = self._execute(args, ''.join(value + '\n' for value in ids).encode())
+            if code:
+                raise GitError('git_failed')
+            return output
+
+        raw = BytesIO(batch(values, 'cat-file', '--batch'))
+        records = {}
+        for value in values:
+            fields = raw.readline().split()
+            if len(fields) != 3 or fields[:2] != [value.encode(), b'commit'] or not fields[2].isdigit():
+                raise GitError('git_failed')
+            size = int(fields[2])
+            if size > 1048576:
+                raise GitError('commit_record_limit')
+            records[value] = self._metadata(value, raw.read(size))
+            if raw.read(1) != b'\n':
+                raise GitError('invalid_commit')
+        if raw.read(1):
+            raise GitError('invalid_commit')
+
+        raw.close()
+        # A shallow boundary can hide real parents. Merges need the union of all parent diffs.
+        values = [value for value in values if len(records[value]['parents']) == 1]
+        if not values or not self.range_complete(values):
+            return
+        changed = batch(values, 'diff-tree', '--stdin', '-r', '--always', '--no-renames', '--raw', '-z')
+        fields = iter(changed.split(b'\0'))
+        header = next(fields)
+        for value in values:
+            if header != value.encode():
+                raise GitError('invalid_diff')
+            paths = set()
+            header = next(fields, None)
+            while header and header.startswith(b':'):
+                # Consume the path separately. It may itself be an OID or start with ':'.
+                path = next(fields, None)
+                if not path:
+                    raise GitError('invalid_diff')
+                paths.add(path.decode('utf-8', errors='backslashreplace'))
+                header = next(fields, None)
+            records[value]['paths'] = sorted(paths)
+        if header != b'' or next(fields, None) is not None:
+            raise GitError('invalid_diff')
+        for value in values:
+            self._remember(value, records[value])
+
+    def _remember(self, value, record):
+        if len(self._commit_cache) >= 256:
+            self._commit_cache.pop(next(iter(self._commit_cache)))
+        self._commit_cache[value] = record
+
     def read_commit(self, value):
         value = oid(value)
         if self.deadline is not None and time.monotonic() >= self.deadline:
@@ -196,6 +269,19 @@ class Repository:
         if value in self._commit_cache:
             return self._commit_cache[value]
         raw = self.run('cat-file', 'commit', value)
+        result = self._metadata(value, raw)
+        paths = set()
+        for parent in result['parents'] or [None]:
+            revisions = [parent, value] if parent else ['--root', value]
+            changed = self.run('diff-tree', '-r', '--no-commit-id', '--no-renames', '--name-only',
+                               '-z', *revisions, '--')
+            paths.update(p.decode('utf-8', errors='backslashreplace') for p in changed.split(b'\x00') if p)
+        result['paths'] = sorted(paths)
+        self._remember(value, result)
+        return result
+
+    @staticmethod
+    def _metadata(value, raw):
         if len(raw) > 1048576:
             raise GitError('commit_record_limit')
         header, separator, message = raw.partition(b'\n\n')
@@ -209,22 +295,11 @@ class Repository:
             raise GitError('invalid_commit')
         content = message.decode('utf-8', errors='replace').rstrip('\n')
         subject, _, body = content.partition('\n')
-        paths = set()
-        for parent in parents or [None]:
-            revisions = [parent, value] if parent else ['--root', value]
-            changed = self.run('diff-tree', '-r', '--no-commit-id', '--no-renames', '--name-only',
-                               '-z', *revisions, '--')
-            paths.update(p.decode('utf-8', errors='backslashreplace') for p in changed.split(b'\x00') if p)
         try:
             committed_at = datetime.fromtimestamp(int(timestamp[1]), UTC).isoformat(timespec='seconds')
         except (ValueError, OverflowError, OSError) as error:
             raise GitError('invalid_commit_time') from error
-        result = dict(oid=value, parents=parents, subject=subject, body=body.lstrip('\n'),
-                      committed_at=committed_at, paths=sorted(paths))
-        if len(self._commit_cache) >= 256:
-            self._commit_cache.pop(next(iter(self._commit_cache)))
-        self._commit_cache[value] = result
-        return result
+        return dict(oid=value, parents=parents, subject=subject, body=body.lstrip('\n'), committed_at=committed_at)
 
     def patch_id(self, value):
         if self.deadline is not None and time.monotonic() >= self.deadline:

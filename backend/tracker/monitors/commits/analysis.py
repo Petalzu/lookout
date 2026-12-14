@@ -72,10 +72,28 @@ def _files(repo, value):
     return StrictChange(oid=value, parent_oid=parent, files=sorted(result, key=lambda item: item.path_b64)) if result else None
 
 
-def analyze(repo, candidate, target, *, history_limit=2000, history_start=None):
+def _revert_chain(reverts, affected):
+    chain = []
+    for value, reverted in reverts.items():
+        if reverted in affected:
+            chain.append(value)
+            affected.add(value)
+    return chain
+
+
+def analyze(repo, candidate, target, *, history_limit=2000, history_start=None, histories=None):
     result: Analysis = {'status': 'unknown', 'reason': None, 'matches': [], 'reverts': [], 'strict_manifest': None,
                         'coverage': {'target': target, 'limit': history_limit, 'complete': False, 'checked': 0, 'start': history_start, 'ancestry_complete': False}}
     try:
+        # Membership proves positive ancestry only. Misses still need the full Git checks.
+        key = (target, history_start, history_limit)
+        cached = histories.get(key) if histories is not None else None
+        if cached and candidate in cached[0]:
+            members, reverts = cached
+            result.update(status='original_reachable', matches=[candidate],
+                          reverts=_revert_chain(reverts, {candidate}))
+            result['coverage'].update(complete=True, checked=len(members), ancestry_complete=True)
+            return result
         candidate = repo.resolve(candidate)
         target = repo.resolve(target)
         reachable = repo.is_ancestor(candidate, target)
@@ -101,10 +119,10 @@ def analyze(repo, candidate, target, *, history_limit=2000, history_start=None):
         associations = set()
         verified: StrictManifest | None = None
         reverts = {}
-        for value in history:
-            commit = repo.read_commit(value)
-            body = commit['subject'] + '\n' + commit['body']
+        for commit in repo.read_commits(history):
+            value = commit['oid']
             if not reachable and value != candidate:
+                body = commit['subject'] + '\n' + commit['body']
                 references = (token for token in re.findall(r'(?<![a-f0-9])[a-f0-9]{7,64}(?![a-f0-9])', body)
                               if candidate.startswith(token))
                 if any(repo.resolve(token) == candidate for token in references):
@@ -125,11 +143,9 @@ def analyze(repo, candidate, target, *, history_limit=2000, history_start=None):
         result['coverage']['complete'] = history_complete
         matched = [change.oid for change in verified.matches] if verified else []
         result['strict_manifest'] = verified.model_dump() if verified else None
-        affected = {candidate, *matched, *associations}
-        for value, reverted in reverts.items():
-            if reverted in affected:
-                result['reverts'].append(value)
-                affected.add(value)
+        if histories is not None and history_complete and target == key[0] and key not in histories:
+            histories[key] = (frozenset(history), reverts)
+        result['reverts'] = _revert_chain(reverts, {candidate, *matched, *associations})
         if reachable:
             return result
         if matched:

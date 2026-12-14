@@ -1,5 +1,5 @@
 {
-  "schema": 5,
+  "schema": 6,
   "scope": "Fixed bounded historical inclusion and conservative real RISC-V backport association; raw-Git technical holdouts are not human relevance labels.",
   "repositories": {
     "qemu": {
@@ -220,12 +220,7 @@
       "name": "qemu-riscv-7df9aa5f6d60",
       "split": "development",
       "cases": [
-        {
-          "window": 0,
-          "candidate": "5ba54cebb427307bac9de75c0ebfbf087957101f",
-          "basis": 0,
-          "expected": {"matches": ["5ba54cebb427307bac9de75c0ebfbf087957101f"]}
-        },
+        {"window": 0, "candidate": "5ba54cebb427307bac9de75c0ebfbf087957101f", "basis": 0},
         {
           "window": 0,
           "candidate": "7df9aa5f6d600584c556776505253e849b3902ee",
@@ -239,12 +234,7 @@
       "name": "qemu-riscv-ddac7cfb00ad",
       "split": "development",
       "cases": [
-        {
-          "window": 0,
-          "candidate": "0d4875d099a3246aeefc2e361c204279274dcdb8",
-          "basis": 0,
-          "expected": {"matches": ["0d4875d099a3246aeefc2e361c204279274dcdb8"]}
-        },
+        {"window": 0, "candidate": "0d4875d099a3246aeefc2e361c204279274dcdb8", "basis": 0},
         {
           "window": 0,
           "candidate": "ddac7cfb00ad771f6ef3450fff2d09e749fdbaf9",
@@ -258,12 +248,7 @@
       "name": "qemu-riscv-9d6ac47d3182",
       "split": "development",
       "cases": [
-        {
-          "window": 0,
-          "candidate": "ab845a4b74e0f7bd3fc4114838c253ffc25930ef",
-          "basis": 0,
-          "expected": {"matches": ["ab845a4b74e0f7bd3fc4114838c253ffc25930ef"]}
-        },
+        {"window": 0, "candidate": "ab845a4b74e0f7bd3fc4114838c253ffc25930ef", "basis": 0},
         {
           "window": 0,
           "candidate": "9d6ac47d3182f2bdadea4bed596c82759a167e67",
@@ -277,12 +262,7 @@
       "name": "qemu-riscv-ebfde6dafff2",
       "split": "development",
       "cases": [
-        {
-          "window": 0,
-          "candidate": "389e0fd0b9061ed7709b6aa651fbb4c3204cbe47",
-          "basis": 0,
-          "expected": {"matches": ["389e0fd0b9061ed7709b6aa651fbb4c3204cbe47"]}
-        },
+        {"window": 0, "candidate": "389e0fd0b9061ed7709b6aa651fbb4c3204cbe47", "basis": 0},
         {
           "window": 0,
           "candidate": "ebfde6dafff2ebfb653d8b9a620ea52a4f714f5b",
@@ -296,12 +276,7 @@
       "name": "qemu-riscv-57d98debdf8a",
       "split": "development",
       "cases": [
-        {
-          "window": 0,
-          "candidate": "7d220b64fb4f6d909972ce10e2770047b297a14d",
-          "basis": 0,
-          "expected": {"matches": ["7d220b64fb4f6d909972ce10e2770047b297a14d"]}
-        },
+        {"window": 0, "candidate": "7d220b64fb4f6d909972ce10e2770047b297a14d", "basis": 0},
         {
           "window": 0,
           "candidate": "57d98debdf8a3a00e6022ad5c4dad1d8c4fa0f39",
@@ -320,7 +295,6 @@
           "candidate": "0846740652d1333369265fa075708b5a386c5ff6",
           "basis": 3,
           "expected": {
-            "matches": ["eb8a247c05a319adbca4741105fa1717a60c1bb0"],
             "strict_manifest": {
               "version": 1,
               "files": [
@@ -360,7 +334,6 @@
           "candidate": "2667133c2799f670366b94059cc0513ae57fe8cb",
           "basis": 3,
           "expected": {
-            "matches": ["87d0c15627e189cb3b4dd84f65022cb75ee13adf"],
             "strict_manifest": {
               "version": 1,
               "files": [
@@ -400,7 +373,6 @@
           "candidate": "438ee08bc97af48ade6365133f2f5b43d4d788ae",
           "basis": 3,
           "expected": {
-            "matches": ["62a019079b32d3bdddc2856cadd6ddef4f719f8d"],
             "strict_manifest": {
               "version": 1,
               "files": [
@@ -440,7 +412,6 @@
           "candidate": "59ecd8a1ac3f05f572155a2d7a81fbeec397e2d3",
           "basis": 3,
           "expected": {
-            "matches": ["2ff183b94fbad0a5e7bb8c3d3ddb7e7c48d0e07f"],
             "strict_manifest": {
               "version": 1,
               "files": [
@@ -519,7 +490,6 @@
           "candidate": "3f3f5cdb929e8621699f92ee6e5018e1e6ea5bf2",
           "basis": 3,
           "expected": {
-            "matches": ["7a9ef209e1419e52efc57250d5add430484ae60a"],
             "strict_manifest": {
               "version": 1,
               "files": [
@@ -580,12 +550,7 @@
       "name": "llvm-riscv-3397c37d5d31",
       "split": "independent",
       "cases": [
-        {
-          "window": 2,
-          "candidate": "3397c37d5d31e4d4cf1226ba1c36824aa2287252",
-          "basis": 4,
-          "expected": {"matches": ["3397c37d5d31e4d4cf1226ba1c36824aa2287252"]}
-        },
+        {"window": 2, "candidate": "3397c37d5d31e4d4cf1226ba1c36824aa2287252", "basis": 4},
         {
           "window": 2,
           "candidate": "589faedadf141e5e63f7a1e92a0327fc9bdc9b09",
@@ -599,12 +564,7 @@
       "name": "llvm-control-239189ca2884",
       "split": "development",
       "cases": [
-        {
-          "window": 2,
-          "candidate": "ca7933e47d3a3451d81e72ac174dcb5aa28b59d1",
-          "basis": 7,
-          "expected": {"matches": ["ca7933e47d3a3451d81e72ac174dcb5aa28b59d1"]}
-        },
+        {"window": 2, "candidate": "ca7933e47d3a3451d81e72ac174dcb5aa28b59d1", "basis": 7},
         {
           "window": 2,
           "candidate": "239189ca28847aa4797368827107c22c32080509",

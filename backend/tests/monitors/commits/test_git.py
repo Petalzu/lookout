@@ -133,3 +133,37 @@ def test_cache_symlinks_and_global_object_alternates_are_rejected(history, tmp_p
     (bare / 'objects/info/alternates').write_text(str(repo.path / '.git/objects') + '\n')
     with pytest.raises(GitError, match='cache_alternates'):
         Repository(bare).fetch('https://example.org/repo.git', 'refs/heads/main')
+
+
+@pytest.mark.parametrize('algorithm', ['sha1', 'sha256'])
+def test_batch_records_match_individual_raw_objects(tmp_path, algorithm):
+    init(tmp_path, object_format=algorithm)
+    (tmp_path / 'base').write_text('base')
+    first = commit(tmp_path, 'first')
+    for name in ['a' * len(first), ':metadata', 'line\nname', '目标']:
+        (tmp_path / name).write_text(name)
+    second = commit(tmp_path, 'riscv\n\nmultiline')
+    git(tmp_path, 'commit', '--allow-empty', '-qm', 'empty')
+    empty = git(tmp_path, 'rev-parse', 'HEAD')
+    git(tmp_path, 'checkout', '-qb', 'side', first)
+    (tmp_path / 'alternate').write_text('extra')
+    side = commit(tmp_path, 'side')
+    git(tmp_path, 'checkout', 'main')
+    git(tmp_path, 'merge', '--no-ff', '--no-edit', 'side')
+    values = [first, second, empty, side, git(tmp_path, 'rev-parse', 'HEAD')]
+    individual = Repository(tmp_path)
+    expected = [individual.read_commit(value) for value in values]
+    assert list(Repository(tmp_path).read_commits(values)) == expected
+    (tmp_path / '.git' / 'shallow').write_text(second + '\n')
+    assert list(Repository(tmp_path).read_commits(values)) == expected
+
+
+def test_batch_limits_fall_back_only_for_combined_io(history):
+    repo, first, second = history
+    expected = [repo.read_commit(value) for value in (first, second)]
+    bounded = Repository(repo.path, output_limit=300)
+    assert list(bounded.read_commits([first, second])) == expected
+    with pytest.raises(GitError, match='output_limit'):
+        list(Repository(repo.path, output_limit=8).read_commits([first, second]))
+    with pytest.raises(GitError, match='git_failed'):
+        list(Repository(repo.path).read_commits([first, 'f' * 40]))

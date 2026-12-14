@@ -21,6 +21,7 @@ NEXT = '2026-11-08T10:00:00+00:00'
 
 @pytest.fixture
 def package(config, snapshot, tmp_path, monkeypatch):
+    monkeypatch.setattr(state, 'utcnow', lambda: STAMP)
     repo_path = tmp_path / 'upstream'
     init(repo_path)
     (repo_path / 'file').write_text('one\n')
@@ -34,7 +35,8 @@ def package(config, snapshot, tmp_path, monkeypatch):
         metadata=dict(version='3.9.0', sources=[{'number': 0, 'url': 'https://example.org/src.tar.xz'}]))}
     revision = state.current_source(snapshot, 'binutils')['revision']
     config['commits'] = dict(repositories={'fixture': dict(url='https://example.org/repo.git',
-        web_url='https://example.org/repo', ref='refs/heads/main', window_start=base)}, batch_size=1)
+        web_url='https://example.org/repo', ref='refs/heads/main', window_start=base)},
+        batch_size=1, regex_timeout_seconds=10)
     config['packages']['binutils'] = {'monitors': {'commits': dict(repository='fixture',
         rules=[{'id': 'riscv', 'keywords': ['riscv']}], mappings={'3.9.0': dict(oid=fix,
             source_revision=revision, source_url='https://example.org/src.tar.xz',
@@ -62,8 +64,33 @@ def test_fixed_manifest_resumes_same_tip(package, monkeypatch):
     assert next_scan['complete']
     assert next_scan['cursor'] == 2
     monkeypatch.setattr(scanning, 'json_size', lambda _: pytest.fail('unchanged records must not be serialized'))
+    monkeypatch.setattr(repo, 'commits', lambda *a, **kw: pytest.fail('unchanged complete history was enumerated'))
     same, saved = advance(repo, policy, next_scan, records, NEXT, 1, fetch=False)
     assert same['ids'] == next_scan['ids'] and saved == records
+
+
+def test_completed_shallow_scan_reopens_same_tip_after_deepening(package):
+    config, _, repo, base, _ = package
+    policy = settings(config).repositories['fixture']
+    git(repo.path, 'checkout', '-qb', 'side', base)
+    (repo.path / 'side').write_text('first\n')
+    hidden = commit(repo.path, 'riscv: formerly hidden')
+    (repo.path / 'side').write_text('second\n')
+    boundary = commit(repo.path, 'side tip')
+    git(repo.path, 'checkout', 'main')
+    git(repo.path, 'merge', '--no-ff', '--no-edit', 'side')
+    shallow = repo.path / '.git' / 'shallow'
+    shallow.write_text(boundary + '\n')
+    previous, records = advance(repo, policy, {}, {}, STAMP, 10, fetch=False)
+    assert previous['complete'] and not previous['history_complete'] and hidden not in records
+    same, records = advance(repo, policy, previous, records, STAMP, 1, fetch=False)
+    assert same['ids'] == previous['ids'] and same['complete'] and not same['history_complete']
+
+    shallow.unlink()
+    scan, records = advance(repo, policy, previous, records, NEXT, 10, fetch=False)
+    assert scan['tip'] == previous['tip'] and scan['history_complete']
+    assert scan['ids'] == repo.commits(scan['tip'], exclude=base, limit=10)
+    assert hidden in records
 
 
 @pytest.mark.parametrize(('relation', 'at', 'reason'), [
@@ -119,7 +146,8 @@ def test_pages_bind_filters_and_exact_batch(package):
 def test_new_candidate_and_failure_retain_only_same_target(package, monkeypatch):
 
     config, db, repo, _, fix = package
-    first = collect(config, db, repositories={'fixture': repo}, now='2026-11-06T10:00:00+00:00')
+    config['commits']['batch_size'] = 2  # Both the refresh and the unseen candidate must run.
+    first = collect(config, db, repositories={'fixture': repo}, now=STAMP)
     saved = first['commits_batches']['binutils']['active']['entries'][0]['sides']['current']
     (repo.path / 'file').write_text('third\n')
     git(repo.path, 'commit', '-qam', 'riscv: later')
@@ -132,12 +160,13 @@ def test_new_candidate_and_failure_retain_only_same_target(package, monkeypatch)
         return original(*args, **kwargs)
 
     monkeypatch.setattr(collector, 'analyze', failed)
-    result = collect(config, db, repositories={'fixture': repo}, now='2026-11-08T10:00:00+00:00')
+    result = collect(config, db, repositories={'fixture': repo}, now=NEXT)
     entries = {item['oid']: item for item in result['commits_batches']['binutils']['active']['entries']}
     assert entries[fix]['sides']['current']['retained']
+    assert entries[fix]['sides']['current']['error'] == 'timeout'
     assert entries[fix]['sides']['current']['checked_at'] == saved['checked_at']
     new_side = entries[new]['sides']['current']
-    assert (new_side['reason'] == 'pending' or new_side['checked_at'] == '2026-11-08T10:00:00+00:00')
+    assert new_side['checked_at'] == NEXT
     assert not new_side.get('retained')
     config['packages']['binutils']['monitors']['commits']['mappings']['3.9.0']['oid'] = 'e' * 40
     monkeypatch.setattr(repo, 'fetch', lambda *a, **k: (_ for _ in ()).throw(GitError('timeout')))
@@ -164,21 +193,32 @@ def test_permanent_failure_does_not_starve_unseen_candidate(package, monkeypatch
     assert len(set(calls)) == 2
 
 
-@pytest.mark.parametrize('relation', [None, 'current', 'outdated'], ids=['initial', 'same-target', 'expired-upgrade'])
-def test_fetch_failure_shares_check_without_advancing_observation(package, monkeypatch, relation):
+@pytest.mark.parametrize(('relation', 'failure'), [
+    pytest.param(None, 'timeout', id='initial'),
+    pytest.param('current', 'timeout', id='same-target'),
+    pytest.param('outdated', 'timeout', id='expired-upgrade'),
+    pytest.param(None, 'cache_symlink', id='cache-initialization'),
+])
+def test_repository_failure_shares_check_without_advancing_observation(package, monkeypatch, relation, failure):
     config, db, repo, _, _ = package
     monkeypatch.setattr(state, 'compare', lambda *_: relation or 'unknown')
     previous = (collect(config, db, repositories={'fixture': repo}, now=STAMP)['commits_batches']['binutils']['active']
                 if relation else None)
     retained = relation == 'current'  # At NEXT the upstream has expired, so an earlier upgrade is no longer eligible.
-    monkeypatch.setattr(repo, 'resolve', lambda ref: (_ for _ in ()).throw(GitError('timeout')))
-    result = collect(config, db, repositories={'fixture': repo}, now=NEXT)
+    def fail(*_args, **_kwargs):
+        raise GitError(failure)
+
+    if failure == 'cache_symlink':
+        monkeypatch.setattr(collector, 'Repository', fail)
+    else:
+        monkeypatch.setattr(repo, 'resolve', fail)
+    result = collect(config, db, repositories=None if failure == 'cache_symlink' else {'fixture': repo}, now=NEXT)
     assert result['commits_batches']['binutils'].get('active') == (previous if retained else None)
     with ProjectedClient(create_app(db)) as client:
         response = client.get('/api/v2/packages/binutils?include=commits')
         assert response.status_code == 200, response.text
         summary = response.json()['monitors']['commits']['check']
-        assert summary['status'] == 'error' and summary['error'] == 'timeout'
+        assert summary['status'] == 'error' and summary['error'] == failure
         history = client.get('/api/v2/packages/binutils/commits')
         assert history.status_code == 200, history.text
         facts = history.json()
@@ -188,7 +228,7 @@ def test_fetch_failure_shares_check_without_advancing_observation(package, monke
         assert all(item['stale'] for item in facts['items'])
         document = client.get('/api/ui/packages/binutils/commits')
         assert document.status_code == 200, document.text
-        assert 'timeout' in document.text and 'Last attempt' in document.text
+        assert failure in document.text and 'Last attempt' in document.text
         assert 'Configured' in document.text
 
 
@@ -360,6 +400,7 @@ def test_rule_failure_is_local_to_one_package(package, monkeypatch):
     original = collector.match_rules
 
     def matching(commit, rules, **kwargs):
+        assert kwargs['timeout_seconds'] == config['commits']['regex_timeout_seconds']
         if rules[0].id == 'bad-rule':
             raise RuleError('regex_timeout')
         return original(commit, rules, **kwargs)
@@ -591,4 +632,37 @@ def test_publication_rejects_changed_inputs(package, monkeypatch, changed_input)
         return original(value)
 
     monkeypatch.setattr(repo, 'read_commit', change)
-    assert 'active' not in collect(config, db, repositories={'fixture': repo})['commits_batches']['binutils']
+    result = collect(config, db, repositories={'fixture': repo})
+    assert changed
+    assert 'active' not in result['commits_batches']['binutils']
+
+
+def test_batch_shares_worker_and_reachable_history_without_sharing_results(package, monkeypatch):
+    import subprocess
+
+    config, db, repo, _, first = package
+    (repo.path / 'other').write_text('two\n')
+    second = commit(repo.path, 'riscv: second')
+    git(repo.path, 'revert', '--no-edit', first)
+    tip = git(repo.path, 'rev-parse', 'HEAD')
+    config['commits']['batch_size'] = 10
+    config['packages']['binutils']['monitors']['commits']['mappings']['3.9.0']['oid'] = tip
+    original = subprocess.Popen
+    workers, histories = [], []
+
+    def record(args, **kwargs):
+        process = original(args, **kwargs)
+        if '-I' in args:
+            workers.append(process)
+        if 'rev-list' in args:
+            histories.append(args)
+        return process
+
+    monkeypatch.setattr(subprocess, 'Popen', record)
+    result = collect(config, db, repositories={'fixture': repo}, now=STAMP)
+    batch = result['commits_batches']['binutils']['active']
+    sides = {item['oid']: item['sides']['current'] for item in batch['entries']}
+    assert sides[first]['reverts'] == [tip] and not sides[second]['reverts']
+    assert all(side['matches'] == [oid] and side['coverage']['checked'] == 4 for oid, side in sides.items())
+    assert len(workers) == 1 and workers[0].returncode == 0
+    assert len(histories) == 2  # one discovery and one target window

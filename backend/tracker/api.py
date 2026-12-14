@@ -11,7 +11,7 @@ from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from tracker import state
-from tracker.monitors.commits.model import StrictManifest
+from tracker.monitors.commits.model import CommitStatus, StrictManifest
 from tracker.monitors.model import RawFinding
 from tracker.monitors.requires.model import RequirementAssessment
 from tracker.presentation import activity as activity_presentation
@@ -321,8 +321,7 @@ class CommitReason(BaseModel):
 
 
 class CommitSide(BaseModel):
-    status: Literal['original_reachable', 'strict_patch_evidence', 'backport_needs_review',
-                    'no_evidence_in_range', 'unknown']
+    status: CommitStatus
     reason: str | None
     matches: list[str]
     reverts: list[str]
@@ -666,12 +665,7 @@ def create_app(db=None):
     def activity_document(name: str, kind: Literal['pr', 'issue'], cursor: str | None = None):
         return activity_presentation.section(name, kind, activity_history(name, kind, cursor, 20))
 
-    @app.get('/api/v2/packages/{name}/commits', response_model=CommitPage)
-    def package_commits(name: str, cursor: str | None = None,
-                        per_page: Annotated[int, Query(ge=1, le=50)] = 20,
-                        status: Literal['original_reachable', 'strict_patch_evidence', 'backport_needs_review',
-                                        'no_evidence_in_range', 'unknown'] | None = None,
-                        rule: Annotated[str | None, Query(min_length=1, max_length=64)] = None):
+    def commits_history(name, cursor, status, rule, per_page=20):
         snap, index, _ = data()
         find_package(name, index)
         try:
@@ -679,19 +673,19 @@ def create_app(db=None):
         except ValueError as error:
             raise HTTPException(422, str(error)) from None
 
+    @app.get('/api/v2/packages/{name}/commits', response_model=CommitPage)
+    def package_commits(name: str, cursor: str | None = None,
+                        per_page: Annotated[int, Query(ge=1, le=50)] = 20,
+                        status: CommitStatus | None = None,
+                        rule: Annotated[str | None, Query(min_length=1, max_length=64)] = None):
+        return commits_history(name, cursor, status, rule, per_page)
+
     @app.get('/api/ui/packages/{name}/commits', response_model=Section)
     def commits_document(name: str, cursor: str | None = None,
-                         status: Literal['original_reachable', 'strict_patch_evidence', 'backport_needs_review',
-                                         'no_evidence_in_range', 'unknown'] | None = None,
+                         status: CommitStatus | None = None,
                          rule: Annotated[str | None, Query(min_length=1, max_length=64)] = None):
         from tracker.presentation.commits import history_section
-        snap, index, _ = data()
-        find_package(name, index)
-        try:
-            history = commits.page(snap, name, cursor=cursor, status=status, rule=rule)
-        except ValueError as error:
-            raise HTTPException(422, str(error)) from None
-        return history_section(name, history, status=status, rule=rule)
+        return history_section(name, commits_history(name, cursor, status, rule), status=status, rule=rule)
 
     @app.get('/api/ui/theme', response_model=DocumentTheme)
     def document_theme():

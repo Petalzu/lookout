@@ -119,7 +119,7 @@ def test_commit_collections_reject_non_mapping_shape(section, values):
 
 
 @pytest.mark.parametrize('section', COLLECTIONS)
-def test_incremental_commit_encodes_and_decodes_only_changed_row(
+def test_incremental_commit_reuses_untouched_rows_and_preserves_empty_sections(
         tmp_path, commits_snapshot, monkeypatch, section):
     db = tmp_path / 'db'
     state.commit(db, commits_snapshot)
@@ -156,23 +156,15 @@ def test_incremental_commit_encodes_and_decodes_only_changed_row(
     same, same_revision = state.read_cached(db, (observed, revision))
     assert same is observed and same_revision == revision
 
-
-@pytest.mark.parametrize('section', COLLECTIONS)
-def test_cached_commit_deletions_preserve_empty_and_absent_collections(tmp_path, commits_snapshot, section):
-    db = tmp_path / 'db'
-    state.commit(db, commits_snapshot)
-    previous = state.read_cached(db)
-    changed = deepcopy(previous[0])
-    subject = next(iter(changed[section]))
-    changed[section][subject].clear()
-    result = state.commit(db, changed, previous=previous)
+    empty = deepcopy(observed)
+    empty[section][subject].clear()
+    result = state.commit(db, empty, previous=(observed, revision))
     assert result['deleted_records'] == 2 and result['changed_records'] == 0
-    following = state.read_cached(db, previous)
-    assert following[0] == changed
-    changed = deepcopy(following[0])
-    changed.pop(section)
-    state.commit(db, changed, previous=following)
-    assert state.read_cached(db, following)[0] == changed
+    following = state.read_cached(db, (observed, revision))
+    assert following[0] == empty
+    absent = {key: value for key, value in empty.items() if key != section}
+    state.commit(db, absent, previous=following)
+    assert state.read_cached(db, following)[0] == absent
     assert previous[0] == commits_snapshot
 
 
@@ -228,17 +220,18 @@ def test_commits_phase_cannot_write_other_fields(section):
         state.merge(state.empty(), 'commits', {section: {}})
 
 
-@pytest.mark.parametrize('key', ['commits:' + REPOSITORY, 'commits:' + REPOSITORY + ':main'])
-def test_commits_component_prefix_is_owned(key):
-    assert state.owns_component('commits', key)
-    assert state.merge(state.empty(), 'commits', {}, {key: {'error': None}})['components'][key] == {'error': None}
-
-
-@pytest.mark.parametrize('key', ['commits', 'commits-other', 'github:' + REPOSITORY, 'builds', 'spec_git'])
-def test_commits_phase_cannot_write_other_components(key):
-    assert not state.owns_component('commits', key)
-    with pytest.raises(ValueError, match='component ownership'):
-        state.merge(state.empty(), 'commits', {}, {key: {}})
+@pytest.mark.parametrize(('key', 'owned'), [
+    ('commits:' + REPOSITORY, True), ('commits:' + REPOSITORY + ':main', True),
+    *[(key, False) for key in ('commits', 'commits-other', 'github:' + REPOSITORY, 'builds', 'spec_git')],
+])
+def test_commits_component_ownership(key, owned):
+    assert state.owns_component('commits', key) == owned
+    components = {key: {'error': None}}
+    if owned:
+        assert state.merge(state.empty(), 'commits', {}, components)['components'][key] == components[key]
+    else:
+        with pytest.raises(ValueError, match='component ownership'):
+            state.merge(state.empty(), 'commits', {}, components)
 
 
 @pytest.mark.parametrize('version', [0, 2, 3])

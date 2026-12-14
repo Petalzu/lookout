@@ -15,6 +15,7 @@ if __name__ != "__main__":
 
 _INPUT_LIMIT = 2 * 1024 * 1024
 _OUTPUT_LIMIT = 1024 * 1024
+_WORKER_FLAGS = ('-I', '-B', '-S')  # The worker uses only the standard library; skip site initialization.
 _ERROR_CODES = frozenset({
     "invalid_budget", "invalid_commit", "invalid_rule", "invalid_regex", "invalid_path",
     "text_limit", "input_limit", "output_limit", "regex_timeout", "worker_error",
@@ -101,6 +102,8 @@ def _keyword_fragment(value, keyword, sensitive, folded):
     position = folded.find(wanted)
     if position < 0:
         return None
+    if len(value) == len(folded):
+        return value[position:position + len(wanted)]
     # Casefold can expand characters, so folded offsets are not original-text offsets.
     offset = 0
     start = None
@@ -114,9 +117,9 @@ def _keyword_fragment(value, keyword, sensitive, folded):
     return None
 
 
-def _evaluate(payload):
+def _compile(rules):
     compiled = []
-    for rule in payload["rules"]:
+    for rule in rules:
         flags = 0 if rule["case_sensitive"] else re.IGNORECASE
         try:
             patterns = [re.compile(pattern, flags) for pattern in rule["patterns"]]
@@ -129,7 +132,10 @@ def _evaluate(payload):
             paths = [re.compile(glob.translate(pattern, recursive=True, include_hidden=True, seps="/"))
                      for pattern in rule["paths"]]
         compiled.append((rule, patterns, paths))
+    return sorted(compiled, key=lambda entry: not entry[0]["exclude"])
 
+
+def _evaluate(commit, compiled):
     result = []
     seen = set()
     output_size = len(b'{"matches":[]}')
@@ -147,14 +153,14 @@ def _evaluate(payload):
         seen.add(key)
         result.append(item)
 
-    for rule, patterns, path_patterns in sorted(compiled, key=lambda entry: not entry[0]["exclude"]):
-        matched_paths = [path for path in payload["commit"]["paths"]
+    for rule, patterns, path_patterns in compiled:
+        matched_paths = [path for path in commit["paths"]
                          if any(pattern.fullmatch(path) for pattern in path_patterns)]
         if path_patterns and not matched_paths:
             continue
         text_matches = []
         for field in ("subject", "body"):
-            value = payload["commit"][field]
+            value = commit[field]
             folded = value.casefold() if rule["keywords"] and not rule["case_sensitive"] else value
             for keyword in rule["keywords"]:
                 fragment = _keyword_fragment(value, keyword, rule["case_sensitive"], folded)
@@ -176,94 +182,84 @@ def _evaluate(payload):
 
 
 def _worker_main():
-    try:
-        raw = sys.stdin.buffer.read(_INPUT_LIMIT + 1)
-        if len(raw) > _INPUT_LIMIT:
-            raise RuleError("input_limit")
-        response = {"matches": _evaluate(json.loads(raw))}
-        output = _encoded(response)
-        if len(output) > _OUTPUT_LIMIT:
-            raise RuleError("output_limit")
-    except RuleError as error:
-        output = _encoded({"error": error.code})
-    except Exception:
-        output = _encoded({"error": "worker_error"})
-    sys.stdout.buffer.write(output)
+    rules = compiled = None
+    while raw := sys.stdin.buffer.readline(_INPUT_LIMIT + 2):
+        try:
+            if len(raw.removesuffix(b"\n")) > _INPUT_LIMIT:
+                raise RuleError("input_limit")
+            payload = json.loads(raw)
+            if rules != payload["rules"]:
+                rules = payload["rules"]
+                compiled = _compile(rules)
+            output = _encoded({"matches": _evaluate(payload["commit"], compiled)})
+            if len(output) > _OUTPUT_LIMIT:
+                raise RuleError("output_limit")
+        except RuleError as error:
+            output = _encoded({"error": error.code})
+        except Exception:
+            output = _encoded({"error": "worker_error"})
+        sys.stdout.buffer.write(output + b"\n")
+        sys.stdout.buffer.flush()
 
 
 def _exchange(process, raw: bytes, deadline: float) -> bytearray:
     import os
     import selectors
-    import subprocess
     import time
+    from select import PIPE_BUF
 
     stdin, stdout = process.stdin, process.stdout
-    if stdin is None or stdout is None:
-        raise RuleError("worker_error")
-    output = bytearray()
+    data, output = memoryview(raw + b"\n"), bytearray()
     offset = 0
     with selectors.DefaultSelector() as selector:
-        for pipe, event in ((stdin, selectors.EVENT_WRITE), (stdout, selectors.EVENT_READ)):
-            os.set_blocking(pipe.fileno(), False)
-            selector.register(pipe, event)
-        while selector.get_map():
+        selector.register(stdin, selectors.EVENT_WRITE)
+        selector.register(stdout, selectors.EVENT_READ)
+        while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise RuleError("regex_timeout")
-            events = selector.select(remaining)
-            if not events:
-                raise RuleError("regex_timeout")
-            for key, _ in events:
+            for key, _ in selector.select(remaining):
                 if key.fileobj is stdin:
-                    try:
-                        offset += os.write(stdin.fileno(), raw[offset:offset + 65536])
-                    except BlockingIOError:
-                        continue
-                    except BrokenPipeError:
-                        offset = len(raw)
-                    if offset == len(raw):
+                    offset += os.write(key.fd, data[offset:offset + PIPE_BUF])
+                    if offset == len(data):
                         selector.unregister(stdin)
-                        stdin.close()
-                else:
-                    try:
-                        chunk = os.read(stdout.fileno(), min(65536, _OUTPUT_LIMIT + 1 - len(output)))
-                    except BlockingIOError:
-                        continue
-                    if not chunk:
-                        selector.unregister(stdout)
-                        stdout.close()
-                    else:
-                        output.extend(chunk)
-                        if len(output) > _OUTPUT_LIMIT:
-                            raise RuleError("output_limit")
+                    continue
+                chunk = os.read(key.fd, min(65536, _OUTPUT_LIMIT + 1 - len(output)))
+                if not chunk:
+                    raise RuleError("worker_error")
+                output.extend(chunk)
+                if b"\n" in chunk:
+                    if offset != len(data) or chunk.find(b"\n") != len(chunk) - 1:
+                        raise RuleError("worker_error")
+                    return output
+                if len(output) > _OUTPUT_LIMIT:
+                    raise RuleError("output_limit")
+
+
+class RuleWorker:
+    """One lazy, isolated process per package batch. Never pipeline untrusted records."""
+
+    def __enter__(self):
+        self.process = None
+        return self
+
+    def request(self, raw, timeout_seconds):
+        import os
+        import subprocess
+        import time
+
+        self.deadline = time.monotonic() + timeout_seconds
         try:
-            process.wait(timeout=max(0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            raise RuleError("regex_timeout") from None
-    return output
-
-
-def _run_worker(raw, timeout_seconds):
-    import os
-    import subprocess
-    import time
-
-    deadline = time.monotonic() + timeout_seconds
-    try:
-        process = subprocess.Popen(
-            [sys.executable, "-I", "-B", os.path.abspath(__file__)],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            bufsize=0, close_fds=True,
-        )
-    except (OSError, ValueError):
-        raise RuleError("worker_error") from None
-    try:
-        output = _exchange(process, raw, deadline)
-        if process.returncode:
-            raise RuleError("worker_error")
-        try:
-            response = json.loads(output)
-        except (ValueError, UnicodeError):
+            if self.process is None:
+                self.process = subprocess.Popen(
+                    [sys.executable, *_WORKER_FLAGS, os.path.abspath(__file__)],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    bufsize=0, close_fds=True,
+                )
+            response = json.loads(_exchange(self.process, raw, self.deadline))
+        except RuleError:
+            raise
+        except (OSError, ValueError):
             raise RuleError("worker_error") from None
         if not isinstance(response, dict):
             raise RuleError("worker_error")
@@ -272,21 +268,30 @@ def _run_worker(raw, timeout_seconds):
         if set(response) != {"matches"} or not isinstance(response["matches"], list):
             raise RuleError("worker_error")
         return response["matches"]
-    except OSError:
-        raise RuleError("worker_error") from None
-    finally:
-        if process.returncode is None:
-            try:
+
+    def __exit__(self, exc_type, _exc, _traceback):
+        import subprocess
+        import time
+
+        process = self.process
+        if process is None:
+            return
+        assert process.stdin is not None and process.stdout is not None
+        try:
+            process.stdin.close()
+            if exc_type is None:
+                if process.wait(timeout=max(0, self.deadline - time.monotonic())) or process.stdout.read(1):
+                    raise RuleError("worker_error")
+        except subprocess.TimeoutExpired:
+            raise RuleError("regex_timeout") from None
+        finally:
+            if process.returncode is None:
                 process.kill()
-            except ProcessLookupError:
-                pass
-        process.wait()
-        for pipe in (process.stdin, process.stdout):
-            if pipe is not None:
-                pipe.close()
+            process.wait()
+            process.stdout.close()
 
 
-def match_rules(commit: dict, rules: list[Rule], *, timeout_seconds=1, text_limit=524288) -> list[dict]:
+def match_rules(commit: dict, rules: list[Rule], *, timeout_seconds=1, text_limit=524288, worker=None) -> list[dict]:
     """Union positive rules; a matching exclusion overrides every positive rule.
 
     Text and paths intersect within a rule; keywords and regexes are alternatives.
@@ -305,10 +310,8 @@ def match_rules(commit: dict, rules: list[Rule], *, timeout_seconds=1, text_limi
     Every regex is compiled before any match-based short circuit, inside the worker.
     RuleError.code is one of _ERROR_CODES; the message never contains input data.
     """
-    import math
-
     if (type(timeout_seconds) not in (int, float) or not 0 < timeout_seconds <= 10
-            or not math.isfinite(timeout_seconds) or type(text_limit) is not int or not 1 <= text_limit <= 1048576):
+            or type(text_limit) is not int or not 1 <= text_limit <= 1048576):
         raise RuleError("invalid_budget")
     data = _commit_data(commit, text_limit)
     selected = _rule_data(rules)
@@ -317,7 +320,11 @@ def match_rules(commit: dict, rules: list[Rule], *, timeout_seconds=1, text_limi
         raise RuleError("input_limit")
     if not selected:
         return []
-    matches = _run_worker(raw, timeout_seconds)
+    if worker is None:
+        with RuleWorker() as owned:
+            matches = owned.request(raw, timeout_seconds)
+    else:
+        matches = worker.request(raw, timeout_seconds)
     identities = {rule["id"] for rule in selected if not rule["exclude"]}
     paths = set(data["paths"])
     for item in matches:

@@ -7,7 +7,7 @@ from collections import defaultdict
 
 def test_fixed_real_cases_have_disjoint_groups_and_full_identity(cases):
     data = cases
-    assert data['schema'] == 5
+    assert data['schema'] == 6
     # Frozen from the independent v4 input before regrouping, not from the analyzer.
     expanded = json.dumps(data['cases'], sort_keys=True, separators=(',', ':')).encode()
     assert hashlib.sha256(expanded).hexdigest() == '63c84957321e7108640946291f8f33d3b96b3f0b2516fac964bddd6ec276957e'
@@ -29,6 +29,8 @@ def test_fixed_real_cases_have_disjoint_groups_and_full_identity(cases):
 
 def test_raw_git_expectations_bind_all_evidence_and_nonempty_negatives(cases):
     data = cases
+    ancestry = {basis['text']: basis['expected'].get('ancestry_complete', data['expectation_defaults']['ancestry_complete'])
+                for basis in data['bases']}
     for case in data['cases']:
         expected = case['expected_details']
         assert expected['identity'] == {key: case[key] for key in ('candidate', 'target', 'start')}
@@ -38,7 +40,7 @@ def test_raw_git_expectations_bind_all_evidence_and_nonempty_negatives(cases):
         assert coverage == dict(target=case['target'], start=case['start'], limit=data['history_limit'],
                                 checked=len(next(window['history'] for window in data['windows']
                                     if window['target'] == case['target'] and window['start'] == case['start'])), complete=True,
-                                ancestry_complete=coverage['ancestry_complete'])
+                                ancestry_complete=ancestry[case['basis']])
         if case['expected'] == 'no_evidence_in_range':
             assert case['start'] != case['target']
             assert coverage['checked'] > 0

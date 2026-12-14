@@ -12,8 +12,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validat
 
 from tracker.monitors.schedule import Schedule
 
-STATUSES = ('original_reachable', 'strict_patch_evidence', 'backport_needs_review',
-            'no_evidence_in_range', 'unknown')
+CommitStatus = Literal['original_reachable', 'strict_patch_evidence', 'backport_needs_review',
+                       'no_evidence_in_range', 'unknown']
 METHOD_VERSION = 3
 STRICT_MANIFEST_VERSION = 1
 STRICT_FILE_LIMIT = 256
@@ -165,7 +165,8 @@ class RepositoryPolicy(Policy):
 
     @property
     def fingerprint(self) -> str:
-        return digest(self.model_dump())
+        # Rebuild manifests written before shallow histories were re-enumerated.
+        return digest({'policy': self.model_dump(), 'manifest_version': 2})
 
     @model_validator(mode='after')
     def object_identity(self):
@@ -269,3 +270,9 @@ def source_binding(source):
     """Evidence dependencies, excluding polling and diagnostic timestamps."""
     return digest({key: source.get(key) for key in
                    ('origin', 'revision', 'version', 'metadata', 'native_query', 'error')})
+
+
+def batch_identity(version):
+    return dict(method_version=METHOD_VERSION, source_identity=version.subject,
+                source_binding=source_binding(version.source), upstream_binding=digest(version.upstream.get('source')),
+                target_version=version.target_version if version.upgrading else None)

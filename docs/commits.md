@@ -72,9 +72,10 @@ strict confirmation. The fact API exposes the complete typed manifest.
 
 Policy also bounds fetch depth, scan/history objects, Git time/output/cache disk,
 saved metadata, batch size/bytes and candidate count (at most 1000). Truncation and
-incomplete processing are explicit. Rules run in an owned, isolated subprocess:
-default one-second wall deadline includes startup and IPC; text, input and output
-are bounded, and timed-out workers are killed and reaped. Parent-only imports do
+incomplete processing are explicit. Each package batch starts an isolated worker
+only when matching new records. Each record has a separate one-second default
+deadline including IPC and any worker startup. Text and response limits apply
+per record. A failure aborts that package's progress and reaps the worker. Parent-only imports do
 not load in the worker; glob support loads only for path rules. Emulated startup
 can exhaust this budget; a configurable demonstration is not a default-budget pass.
 
@@ -82,6 +83,11 @@ Shallow history supports a declared patch window only if no enumerated object is
 a shallow boundary. Negative ancestry additionally needs complete history or a
 proven reverse-ancestor relation. Parent identities come from raw commit headers.
 Budget failures and missing objects never become successful empty evidence.
+Object reads use chunks of up to 128 commits. Combined input or output overflow
+falls back to bounded individual reads. Merges and shallow boundaries retain
+explicit parent comparisons. Within one package batch, membership in a fully
+checked target window proves positive ancestry. Each candidate follows its own
+revert chain. A miss still requires the usual ancestry and patch checks.
 
 ## Identity, persistence and recovery
 
@@ -137,8 +143,8 @@ ABI 6+; do not disable isolation or NFS storage guards to pass on an unsuitable 
 
 The [frozen corpus](../backend/tests/fixtures/commits-real-cases.json) contains 31
 QEMU/LLVM cases: 18 development, 13 independent, 12 disjoint modification groups
-and 12 nonempty negatives (QEMU 25 / LLVM 6). Schema 5 groups by modification and
-shares repeated expectations; schema 4 remains replayable. Expansion retains
+and 12 nonempty negatives (QEMU 25 / LLVM 6). Schema 6 derives duplicate match IDs
+from the annotated original or strict proof; schemas 4 and 5 remain replayable. Expansion retains
 every independent assertion; `source_manifest` identifies the original full raw-Git
 annotations by commit and SHA-256. Historical one-off tools remain in that commit.
 

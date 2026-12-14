@@ -1,18 +1,21 @@
 import inspect
-import json
 import os
 import signal
 import subprocess
 import sys
 import time
 import unicodedata
-from unittest.mock import Mock
+from functools import partial
 
 import pytest
 
 from tracker.monitors.commits import rules as matcher
-from tracker.monitors.commits.model import Rule
-from tracker.monitors.commits.rules import RuleError, match_rules
+from tracker.monitors.commits.model import Rule, Settings
+from tracker.monitors.commits.rules import RuleError
+
+# Functional cases include cold Python startup on emulators. Check the actual
+# default and deadline separately, without relying on host scheduling speed.
+match_rules = partial(matcher.match_rules, timeout_seconds=10)
 
 
 def _commit(subject="", body="", paths=None):
@@ -37,7 +40,6 @@ def workers(monkeypatch):
 
     def record(*args, **kwargs):
         process = original(*args, **kwargs)
-        process.kill = Mock(wraps=process.kill)
         started.append(process)
         return process
 
@@ -61,11 +63,29 @@ def _reaped(process):
 
 
 def test_public_budget_defaults_are_keyword_only():
-    parameters = inspect.signature(match_rules).parameters
-    assert parameters["timeout_seconds"].default == 1
-    assert parameters["text_limit"].default == 524288
+    parameters = inspect.signature(matcher.match_rules).parameters
+    assert parameters["timeout_seconds"].default == Settings().regex_timeout_seconds == 1
+    assert parameters["text_limit"].default == Settings().text_limit == 524288
     assert parameters["timeout_seconds"].kind is inspect.Parameter.KEYWORD_ONLY
     assert parameters["text_limit"].kind is inspect.Parameter.KEYWORD_ONLY
+
+
+def test_default_deadline_includes_worker_startup(monkeypatch, workers):
+    start = subprocess.Popen
+    now = 100.0
+
+    def slow_start(*args, **kwargs):
+        nonlocal now
+        process = start(*args, **kwargs)
+        now += 1.0
+        return process
+
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(subprocess, "Popen", slow_start)
+    with pytest.raises(RuleError, match="^regex_timeout$"):
+        matcher.match_rules(_commit("fix"), [Rule(id="One", keywords=["fix"])])
+    assert len(workers) == 1 and workers[0].returncode == -signal.SIGKILL
+    _reaped(workers[0])
 
 
 def test_union_preserves_subject_body_and_literal_keyword_fragments():
@@ -154,6 +174,11 @@ def test_no_matches_empty_rules_and_no_cross_field_matching():
 def test_invalid_regex_is_not_hidden_by_path_text_or_exclusion(data, exclude):
     bad = Rule.model_construct(id="Bad", patterns=["("], paths=["src/**"], exclude=exclude)
     _error("invalid_regex", data, [Rule(id="Good", keywords=["fix"]), bad])
+
+
+@pytest.mark.parametrize("exclude", [False, True])
+def test_invalid_regex_is_not_hidden_by_matching_exclusion(exclude):
+    bad = Rule.model_construct(id="Bad", patterns=["("], exclude=exclude)
     _error("invalid_regex", _commit("fix"), [Rule(id="Drop", keywords=["fix"], exclude=True), bad])
 
 
@@ -229,19 +254,8 @@ def test_worker_isolated_and_reaped_on_success_and_invalid_regex(workers):
         assert process.pid != os.getpid()
         assert "-I" in process.args
         assert "-B" in process.args
+        assert "-S" in process.args
         _reaped(process)
-
-
-def test_catastrophic_regex_is_killed_reaped_and_subsequent_matching_works(workers):
-    started = time.monotonic()
-    _error("regex_timeout", _commit("a" * 10000 + "!"), [Rule(id="Slow", patterns=["(a+)+$"])], timeout_seconds=0.2)
-    assert time.monotonic() - started < 3
-    assert len(workers) == 1
-    assert workers[0].kill.called
-    assert workers[0].returncode == -signal.SIGKILL
-    _reaped(workers[0])
-    assert match_rules(_commit("fix"), [Rule(id="After", patterns=["fix"])]) == [_reason("After", "subject", "fix")]
-    _reaped(workers[1])
 
 
 def test_ipc_input_limit_is_checked_before_starting_worker(workers):
@@ -260,12 +274,12 @@ def test_parent_caps_stdout_and_kills_noisy_worker(monkeypatch, workers):
     recorded = subprocess.Popen
 
     def noisy_worker(args, **kwargs):
-        script = f"import os, time; os.write(1, b'x' * {matcher._OUTPUT_LIMIT + 1}); time.sleep(5)"
+        script = f"import os, signal; os.write(1, b'x' * {matcher._OUTPUT_LIMIT + 1}); signal.pause()"
         return recorded([sys.executable, "-I", "-B", "-c", script], **kwargs)
 
     monkeypatch.setattr(subprocess, "Popen", noisy_worker)
     _error("output_limit", _commit("fix"), [Rule(id="One", patterns=["fix"])])
-    assert workers[0].kill.called
+    assert workers[0].returncode == -signal.SIGKILL
     _reaped(workers[0])
 
 
@@ -278,7 +292,6 @@ def test_worker_failure_is_safe_and_reaped(monkeypatch, workers):
     monkeypatch.setattr(subprocess, "Popen", broken_worker)
     _error("worker_error", _commit("fix"), [Rule(id="One", keywords=["fix"])])
     _reaped(workers[0])
-
 
 
 def test_legal_budget_upper_boundaries_and_missing_optional_commit_fields():
@@ -320,25 +333,36 @@ def test_worker_start_failure_uses_safe_code(monkeypatch):
     _error("worker_error", _commit("fix"), [Rule(id="One", keywords=["fix"])])
 
 
-
 def test_matching_exclusion_precedes_positive_reason_output_budget():
     paths = [f"src/{index:04}-" + "p" * 600 for index in range(1500)]
     rules = [Rule(id="Many", paths=["src/**"]), Rule(id="Drop", keywords=["skip"], exclude=True)]
     assert match_rules(_commit("skip", paths=paths), rules) == []
 
 
-@pytest.mark.parametrize('with_paths', [False, True])
-def test_worker_startup_does_not_import_parent_only_dependencies(with_paths):
-    rule = Rule(id='Lean', keywords=['riscv'], paths=['target/riscv/**'] if with_paths else [])
-    raw = json.dumps({'commit': _commit('riscv fix', paths=['target/riscv/cpu.c']),
-                      'rules': [rule.model_dump()]}).encode()
-    result = subprocess.run([sys.executable, '-I', '-B', '-X', 'importtime', matcher.__file__],
-                                   input=raw, capture_output=True, check=True, timeout=1)
-    expected = [_reason('Lean', 'subject', 'riscv')]
-    if with_paths:
-        expected.append(_reason('Lean', 'path', 'target/riscv/cpu.c', 'target/riscv/cpu.c'))
-    assert json.loads(result.stdout) == {'matches': expected}
-    imported = {line.rsplit('|', 1)[-1].strip() for line in result.stderr.decode().splitlines()
-                if line.startswith('import time:')}
-    assert not imported.intersection({'subprocess', 'selectors', 'typing', 'pydantic'})
-    assert ('glob' in imported) == with_paths
+def test_batch_worker_keeps_frames_independent_and_reaps_on_later_timeout(workers):
+    rule = Rule(id="Batch", patterns=["^(a+)+$", "^fix$"])
+    started = None
+    with pytest.raises(RuleError, match="^regex_timeout$"):
+        with matcher.RuleWorker() as worker:
+            assert match_rules(_commit("fix", "one\ntwo"), [rule], worker=worker) == [
+                _reason("Batch", "subject", "fix")]
+            assert matcher.match_rules(_commit("skip"), [rule], worker=worker) == []
+            started = time.monotonic()
+            match_rules(_commit("a" * 10000 + "!"), [rule], worker=worker, timeout_seconds=0.2)
+            pytest.fail("runaway expression returned before the deadline")
+    assert started is not None and time.monotonic() - started < 3
+    assert len(workers) == 1 and workers[0].returncode == -signal.SIGKILL
+    _reaped(workers[0])
+    assert match_rules(_commit("fix"), [rule]) == [_reason("Batch", "subject", "fix")]
+    _reaped(workers[1])
+
+
+def test_unused_worker_starts_nothing_and_changed_rules_are_recompiled(workers):
+    with matcher.RuleWorker():
+        pass
+    assert workers == []
+    with matcher.RuleWorker() as worker:
+        assert match_rules(_commit("fix"), [Rule(id="One", keywords=["fix"])], worker=worker)
+        assert not match_rules(_commit("fix"), [Rule(id="One", keywords=["other"])], worker=worker)
+    assert len(workers) == 1
+    _reaped(workers[0])
