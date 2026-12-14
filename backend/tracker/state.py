@@ -62,7 +62,7 @@ def read_cached(db, previous: tuple[storage.Snapshot, storage.Revision | None] |
     return snapshot, revision
 
 
-def commit_build_heartbeat(db, latest, patches, component):
+def commit_build_heartbeat(db, latest, patches, component, *, revision):
     """Return True only when a complete successful poll changed no status facts.
 
     Called under writer_lock. A partial/failing response, scope change or changed
@@ -89,11 +89,8 @@ def commit_build_heartbeat(db, latest, patches, component):
                     or {k: v for k, v in fact.items() if k not in stamps} !=
                        {k: v for k, v in old.items() if k in BUILD_FIELDS['builds'] - stamps}):
                 return False
-    with closing(sqlite3.connect(db, timeout=10)) as conn, conn:
-        updated = conn.execute('UPDATE snapshot_clock SET build_checked_at=? WHERE id=1', (stamp,))
-        if updated.rowcount != 1:
-            raise ValueError('snapshot clock row is missing')
-        return True
+    storage.update_build_clock(db, stamp, revision)
+    return True
 
 
 def commit(db, snapshot, *, previous=None):
@@ -102,10 +99,57 @@ def commit(db, snapshot, *, previous=None):
     Concurrent writers must hold writer_lock across read/merge/commit; a transaction
     alone cannot prevent overwriting a newer snapshot with old input.
     Each payload write gets a new storage revision, even if generation is unchanged.
-    ``previous`` is an unmodified read_cached result; its storage revision and
-    heartbeat are checked before skipping serialization of equal observations.
+    Omitting ``previous`` permits initialization only, never replacement.
+    ``previous`` supplies the expected storage revision and heartbeat. Payloads
+    are compared with database digests, never with mutable caller-owned objects.
     """
     return storage.commit(db, snapshot, previous=previous)
+
+def commit_monitors(db, fields, *, previous):
+    """Replace only phase-owned monitor data, without copying the rest of the snapshot."""
+    if 'monitors' not in fields or set(fields) - PHASE_FIELDS['monitors']:
+        raise ValueError('snapshot phase field ownership violation')
+    return _commit_sections(db, 'monitors', fields, {}, previous)
+
+
+def commit_upstreams(db, fields, components, *, previous):
+    """Replace the upstream phase's tracks and patch its component atomically."""
+    if 'tracks' not in fields or set(fields) - PHASE_FIELDS['upstreams'] or set(components) - {'nvchecker'}:
+        raise ValueError('snapshot phase field ownership violation')
+    return _commit_sections(db, 'upstreams', fields, components, previous)
+
+
+def commit_evidence(db, fields, components, *, previous):
+    """Replace the complete commits phase, including removal of retired components."""
+    if set(fields) != PHASE_FIELDS['commits']:
+        raise ValueError('snapshot phase field ownership violation')
+    if any(not owns_component('commits', key) for key in components):
+        raise ValueError('snapshot component ownership violation')
+    base, revision = previous
+    if revision is None:
+        return _commit_sections(db, 'commits', fields, components, previous)
+    retained = {key: value for key, value in base['components'].items() if not owns_component('commits', key)}
+    changes = {**fields, 'components': {**retained, **components}}
+    if all(base.get(key) == value for key, value in changes.items()):
+        return base
+    return _publish_sections(db, changes, previous)
+
+
+def _commit_sections(db, phase, fields, components, previous):
+    base, revision = previous
+    if revision is None:
+        result = merge(base, phase, fields, components)
+        commit(db, result, previous=previous)
+        return result
+    changes = {**fields, 'components': {**base['components'], **components}} if components else fields
+    return _publish_sections(db, changes, previous)
+
+
+def _publish_sections(db, changes, previous):
+    base, _ = previous
+    storage.commit_sections(db, changes, previous=previous)
+    return {**base, **changes, 'generation': base['generation'] + 1}
+
 
 @contextmanager
 def writer_lock(db, timeout=0):
@@ -228,7 +272,7 @@ PHASE_FIELDS = {
     'upstreams': frozenset(('tracks', 'native_ids', 'nv_digest', 'bindings')),
     'specs': frozenset(('specs', 'spec_interval_seconds')),
     'monitors': frozenset(('monitors', 'monitor_catalog', 'monitor_stale_after_seconds', 'dependency_packages',
-                           'dependency_environments')),
+                           'dependency_environments', 'monitor_refresh')),
     'builds': frozenset(('builds',)),
     'github': frozenset(('github_items', 'github_links', 'github_repositories')),
     'commits': frozenset(('commits_records', 'commits_scans', 'commits_evidence', 'commits_batches')),

@@ -112,42 +112,42 @@ def published_image(reference, current_image, current_revision, workflow, *, sta
                 body = response.read(_MAX_RESPONSE + 1)
                 etag = getattr(response, 'headers', {}).get('ETag')
         except HTTPError as error:
-            if error.code == 304 and previous.get('body'):
-                body = previous['body'].encode()
-                etag = previous.get('etag')
-            else:
-                limited = error.code == 429 or error.code == 403 and (
-                    error.headers.get('Retry-After') or error.headers.get('X-RateLimit-Remaining') == '0')
-                permission_denied = False
-                if token and error.code == 403 and not limited:
-                    try:
-                        message = json.loads(error.read(65536)).get('message', '')
-                    except (ValueError, AttributeError):
-                        message = ''
-                    permission_denied = message in (
-                        'Resource not accessible by personal access token',
-                        'Resource not accessible by integration')
-                if token and (error.code == 401 or permission_denied):
-                    auth_retry_at = now + 3600
-                    token = None
-                    request.remove_header('Authorization')
+            with error:
+                if error.code == 304 and previous.get('body'):
+                    body = previous['body'].encode()
+                    etag = previous.get('etag')
+                else:
+                    limited = error.code == 429 or error.code == 403 and (
+                        error.headers.get('Retry-After') or error.headers.get('X-RateLimit-Remaining') == '0')
+                    permission_denied = False
+                    if token and error.code == 403 and not limited:
+                        try:
+                            message = json.loads(error.read(65536)).get('message', '')
+                        except (ValueError, AttributeError):
+                            message = ''
+                        permission_denied = message in (
+                            'Resource not accessible by personal access token',
+                            'Resource not accessible by integration')
+                    if token and (error.code == 401 or permission_denied):
+                        auth_retry_at = now + 3600
+                        token = None
+                        request.remove_header('Authorization')
+                        if state_path:
+                            save_checkpoint({**previous, 'key': key, 'checked_at': now, 'authenticated': False})
+                        if previous.get('next_attempt_at', 0) > now:
+                            raise Deferred(previous['reason'], previous['next_attempt_at']) from None
+                        auth_probe = False
+                        continue
+                    if auth_probe:
+                        auth_retry_at = max(now + 3600, cooldown(error.headers, now))
+                        if state_path:
+                            save_checkpoint({**previous, 'key': key, 'authenticated': False})
+                        raise Deferred('GitHub authentication probe deferred', auth_retry_at) from None
+                    reason = 'GitHub rate limit' if limited else ('GitHub authentication failed' if error.code == 401 else 'GitHub publication access failed')
+                    retry = cooldown(error.headers, now) if limited else now + (3600 if error.code in (401, 403) else 300)
                     if state_path:
-                        save_checkpoint({**previous, 'key': key, 'checked_at': now, 'authenticated': False})
-                    error.close()
-                    if previous.get('next_attempt_at', 0) > now:
-                        raise Deferred(previous['reason'], previous['next_attempt_at']) from None
-                    auth_probe = False
-                    continue
-                if auth_probe:
-                    auth_retry_at = max(now + 3600, cooldown(error.headers, now))
-                    if state_path:
-                        save_checkpoint({**previous, 'key': key, 'authenticated': False})
-                    raise Deferred('GitHub authentication probe deferred', auth_retry_at) from None
-                reason = 'GitHub rate limit' if limited else ('GitHub authentication failed' if error.code == 401 else 'GitHub publication access failed')
-                retry = cooldown(error.headers, now) if limited else now + (3600 if error.code in (401, 403) else 300)
-                if state_path:
-                    save_checkpoint({'key': key, 'reason': reason, 'next_attempt_at': retry})
-                raise Deferred(reason, retry) from None
+                        save_checkpoint({'key': key, 'reason': reason, 'next_attempt_at': retry})
+                    raise Deferred(reason, retry) from None
         except (URLError, TimeoutError) as error:
             if auth_probe and state_path:
                 auth_retry_at = now + 3600

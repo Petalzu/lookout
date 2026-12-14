@@ -10,13 +10,13 @@ from tracker import config as cfg
 from tracker import identity as package_identity
 from tracker import state
 from tracker.monitors import observations as history
-from tracker.monitors.model import CORE_IDS, fingerprint, validate_findings, validate_url
+from tracker.monitors.model import CORE_IDS, CheckError, fingerprint, validate_findings, validate_url
 from tracker.monitors.registry import REGISTRY
 from tracker.monitors.requires.model import validate_provides
-from tracker.monitors.schedule import Schedule
+from tracker.monitors.schedule import Schedule, needs_retry
 from tracker.monitors.source.release import pinned_revision, pinned_tag, source_archives
 from tracker.monitors.version import compare as version_status
-from tracker.providers.client import IO
+from tracker.providers.client import IO, failure_code
 
 DEFAULT_REFRESH = Schedule(interval_seconds=21600)
 
@@ -92,7 +92,7 @@ def plan(config, snapshot, name, provider, *, version=None):
         input_error = None
     except Exception as error:
         # A bad package identity must not abort checks for other packages/providers.
-        inputs, input_error = None, type(error).__name__
+        inputs, input_error = None, (error.code if isinstance(error, CheckError) else type(error).__name__)
     note, status = None, 'pending'
     if input_error:
         status, note = 'error', 'Monitor input configuration could not be prepared.'
@@ -118,19 +118,21 @@ def plan(config, snapshot, name, provider, *, version=None):
     fingerprint_inputs = ({'invalid_configuration': repr(configured), 'identity': identity}
                           if input_error else inputs)
     query_subject = current
-    query_key = None
+    query_fingerprint = None
     try:
         select = getattr(adapter, 'query_subject', None)
         if select and inputs is not None and not input_error:
             query_subject = select(current, inputs)
-        query_key = fingerprint({'provider': provider, 'subject': query_subject, 'inputs': fingerprint_inputs})
-        fp = fingerprint({'provider': provider, 'adapter_version': adapter.VERSION,
-                          'subject': query_subject, 'inputs': fingerprint_inputs})
+        query_fingerprint = fingerprint({'provider': provider, 'subject': query_subject, 'inputs': fingerprint_inputs})
+        input_fingerprint = fingerprint({'provider': provider, 'adapter_version': adapter.VERSION,
+                                         'subject': query_subject, 'inputs': fingerprint_inputs})
     except Exception as error:
-        status, note, input_error = 'error', 'Monitor query input could not be prepared.', type(error).__name__
-        fp = fingerprint({'provider': provider, 'subject': current, 'inputs': fingerprint_inputs,
-                          'adapter_version': adapter.VERSION, 'query_error': input_error})
-    return {'subject': current, 'scope': scope, 'fingerprint': fp, 'query_fingerprint': query_key, 'inputs': inputs,
+        status, note, input_error = 'error', 'Monitor query input could not be prepared.', (
+            error.code if isinstance(error, CheckError) else type(error).__name__)
+        input_fingerprint = fingerprint({'provider': provider, 'subject': current, 'inputs': fingerprint_inputs,
+                                         'adapter_version': adapter.VERSION, 'query_error': input_error})
+    return {'subject': current, 'scope': scope, 'fingerprint': input_fingerprint,
+            'query_fingerprint': query_fingerprint, 'inputs': inputs,
             'adapter_version': adapter.VERSION,
             'status': status, 'input_status': status, 'note': note, 'findings': [], 'error': input_error}
 
@@ -148,7 +150,7 @@ def evidence_revision(subject, findings):
     return fingerprint({'subject': subject, 'findings': sorted(normalized, key=lambda f: f['id'])})
 
 
-def same_scope(proposed, previous, scope):
+def same_release_inputs(proposed, previous, scope):
     """Match upstream-release scopes only; source revisions are not dependencies here."""
     if (not previous or previous.get('scope') != 'current_and_upgrade'
             or previous.get('adapter_version') != proposed.get('adapter_version')
@@ -160,7 +162,7 @@ def same_scope(proposed, previous, scope):
 
 def retain_current(proposed, previous):
     retained = history.retain(proposed, previous)
-    if proposed['scope'] != 'current_and_upgrade' or not same_scope(proposed, previous, 'current'):
+    if proposed['scope'] != 'current_and_upgrade' or not same_release_inputs(proposed, previous, 'current'):
         return retained
     check = previous.get('scope_checks', {}).get('current')
     if not check:
@@ -185,18 +187,18 @@ def previous_query(provider, proposed, previous):
     select = getattr(adapter, 'query_subject', None)
     try:
         query = select(subject, inputs) if select else subject
-        key = fingerprint({'provider': provider, 'subject': query, 'inputs': inputs})
+        query_fingerprint = fingerprint({'provider': provider, 'subject': query, 'inputs': inputs})
     except (ValueError, TypeError, KeyError):
         return previous
-    saved = {**previous, 'query_fingerprint': key}
-    if (key == proposed.get('query_fingerprint')
+    saved = {**previous, 'query_fingerprint': query_fingerprint}
+    if (query_fingerprint == proposed.get('query_fingerprint')
             and previous.get('adapter_version') == proposed.get('adapter_version')
             and previous.get('scope') == proposed['scope']):
         saved.update(fingerprint=proposed['fingerprint'], subject=proposed['subject'])
     return saved
 
 
-def retain_scopes(output, proposed, previous, at, observed_at=None):
+def retain_scopes(output, proposed, previous, attempted_at, observed_at=None):
     """Failure retains dated evidence for that release only, never refreshes it."""
     expected = {'current'} | ({'upgrade'} if proposed['subject'].get('target_version') else set())
     if set(output['scope_checks']) != expected:
@@ -211,9 +213,9 @@ def retain_scopes(output, proposed, previous, at, observed_at=None):
             validate_url(component['url'])
         if check.get('provides') and check['status'] != 'ok':
             raise ValueError('provided components require a successful release check')
-        old = previous.get('scope_checks', {}).get(scope, {}) if same_scope(proposed, previous, scope) else {}
-        checks[scope] = {**check, 'attempted_at': at,
-                         'checked_at': (observed_at or at) if check['status'] == 'ok' else old.get('checked_at')}
+        old = previous.get('scope_checks', {}).get(scope, {}) if same_release_inputs(proposed, previous, scope) else {}
+        checks[scope] = {**check, 'attempted_at': attempted_at,
+                         'checked_at': (observed_at or attempted_at) if check['status'] == 'ok' else old.get('checked_at')}
         if check['status'] != 'ok' and old:
             findings.extend(f for f in previous.get('findings', []) if f['scope'] == scope)
             if 'provides' in old:
@@ -221,23 +223,23 @@ def retain_scopes(output, proposed, previous, at, observed_at=None):
     return {**output, 'scope_checks': checks, 'findings': findings}
 
 
-def failed(proposed, previous, error, at):
+def failed(proposed, previous, error, attempted_at):
     """A failed policy/check retains only evidence for this exact input."""
     old = previous if previous and previous.get('fingerprint') == proposed['fingerprint'] else {}
-    result = {**proposed, 'status': 'error', 'attempted_at': at,
+    result = {**proposed, 'status': 'error', 'attempted_at': attempted_at,
             'failures': old.get('failures', 0) + 1,
             'checked_at': old.get('checked_at'), 'findings': old.get('findings', []),
             'evidence_revision': old.get('evidence_revision'), 'changed_at': old.get('changed_at'),
-            'error': type(error).__name__, 'note': 'Check failed; matching prior findings are retained, not refreshed.'}
+            'error': error.code if isinstance(error, CheckError) else failure_code(error), 'note': 'Check failed; matching prior findings are retained, not refreshed.'}
     if proposed['scope'] == 'current_and_upgrade':
-        scopes = [scope for scope in ('current', 'upgrade') if same_scope(proposed, previous, scope)]
+        scopes = [scope for scope in ('current', 'upgrade') if same_release_inputs(proposed, previous, scope)]
         result['findings'] = [f for f in (previous or {}).get('findings', []) if f['scope'] in scopes]
         result['scope_checks'] = {scope: {**previous.get('scope_checks', {}).get(scope, {}),
-            'status': 'error', 'note': result['note'], 'attempted_at': at} for scope in scopes}
+            'status': 'error', 'note': result['note'], 'attempted_at': attempted_at} for scope in scopes}
     return history.retain(result, previous) if not old or old.get('last_result') else result
 
 
-def execute(provider, proposed, io, previous=None, *, schedule=None):
+def execute(provider, proposed, io, previous=None, *, schedule=None, prepared=None):
     previous = previous_query(provider, proposed, previous)
     if proposed['status'] != 'pending':
         if (proposed['status'] == 'unsupported' and previous
@@ -250,18 +252,22 @@ def execute(provider, proposed, io, previous=None, *, schedule=None):
         # Source unavailability also gates the upgrade and changes its query.
         # Preserve only matching current evidence, dated and input-unavailable.
         return retain_current(proposed, previous)
-    at = state.utcnow()
+    attempted_at = state.utcnow()
     old = previous if previous and previous.get('fingerprint') == proposed['fingerprint'] else {}
     try:
         policy = schedule or refresh_policy(provider, proposed, old, {})
         # A short module recheck must not silently reuse the transport's six-hour cache.
         max_age = policy.interval_seconds
-        if old.get('status') in ('error', 'partial'):
+        if needs_retry(old):
             max_age = min(max_age, policy.retry_seconds)
         scoped_io = io.for_hosts(REGISTRY[provider].HOSTS, max_age=max_age)
-        output = REGISTRY[provider].check(proposed['subject'], proposed['inputs'], scoped_io)
+        adapter = REGISTRY[provider]
+        args = (proposed['subject'], proposed['inputs'], scoped_io)
+        if isinstance(prepared, Exception):
+            raise prepared
+        output = adapter.check(*args) if prepared is None else getattr(adapter, 'check_prepared')(*args, prepared)
         # Reinterpreting cached bytes is not a new upstream observation.
-        observed_at = getattr(scoped_io, 'observed_at', None) or at
+        observed_at = getattr(scoped_io, 'observed_at', None) or attempted_at
         expected_keys = {'status', 'findings', 'note'}
         combined = proposed['scope'] == 'current_and_upgrade'
         if combined:
@@ -276,7 +282,7 @@ def execute(provider, proposed, io, previous=None, *, schedule=None):
             if f['scope'] == 'upgrade' and f['target_version'] != proposed['subject'].get('target_version'):
                 raise ValueError('monitor finding target mismatch')
         if combined:
-            output = retain_scopes(output, proposed, previous, at, observed_at)
+            output = retain_scopes(output, proposed, previous, attempted_at, observed_at)
         revision_input = {'input_fingerprint': proposed['fingerprint']}
         provides = {scope: sorted(check['provides'], key=fingerprint)
                     for scope, check in output.get('scope_checks', {}).items() if check.get('provides')}
@@ -288,15 +294,15 @@ def execute(provider, proposed, io, previous=None, *, schedule=None):
             output['findings'] = old['findings']
         checked_at = (max((c['checked_at'] for c in output['scope_checks'].values() if c.get('checked_at')), default=None)
                       if combined else observed_at)
-        result = {**proposed, **output, 'attempted_at': at, 'checked_at': checked_at,
-                'failures': old.get('failures', 0) + 1 if output['status'] in ('partial', 'error') else 0,
+        result = {**proposed, **output, 'attempted_at': attempted_at, 'checked_at': checked_at,
+                'failures': old.get('failures', 0) + 1 if needs_retry(output) else 0,
                 'evidence_revision': revision,
-                'changed_at': old.get('changed_at') if unchanged else at}
-        if output['status'] in ('error', 'partial', 'unsupported'):
+                'changed_at': old.get('changed_at') if unchanged else attempted_at}
+        if output['status'] in ('error', 'partial', 'unsupported') and not history.has_primary_result(result):
             return history.retain(result, previous)
         return result
     except Exception as error:
-        return failed(proposed, previous, error, at)
+        return failed(proposed, previous, error, attempted_at)
 
 
 def check(config, snapshot, name, provider, io):
@@ -306,16 +312,48 @@ def check(config, snapshot, name, provider, io):
     return execute(provider, proposed, io, schedule=refresh_policy(provider, proposed, {}, settings(config)))
 
 
+def refresh_counts(queue, completed, valid):
+    counts_by_provider = {provider: dict(counts) for provider, counts in queue.items()}
+
+    def advanced(new, old):
+        checked = new.get('checked_at')
+        return checked and checked > (old.get('checked_at') or '')
+
+    for (name, provider), (fact, previous) in completed.items():
+        counts = counts_by_provider[provider]
+        counts['completed'] += 1
+        published = valid.get(name, {}).get(provider, {})
+        if (published.get('fingerprint') != fact['fingerprint']
+                or published.get('attempted_at') != fact['attempted_at']
+                or published.get('input_status') != 'pending'):
+            counts['discarded'] += 1
+            continue
+        if fact['status'] in ('error', 'partial'):
+            counts['failed_or_partial'] += 1
+        if scopes := fact.get('scope_checks'):
+            newer = any(advanced(check, previous.get('scope_checks', {}).get(scope, {}))
+                        for scope, check in scopes.items())
+        else:
+            newer = advanced(fact, previous)
+        if newer:
+            counts['fresh'] += 1
+    return counts_by_provider
+
+
 def collect(config, config_path, db, *, io=None):
     options = settings(config)
     own_io = io is None
     io = io or IO(Path(db).parent / 'monitor-cache', workers=options['workers'])
     try:
         with state.writer_lock(str(db) + '.monitors'):
-            snapshot = state.read(db)
+            previous_snapshot = state.read_cached(db)
+            snapshot = previous_snapshot[0]
             observations, jobs = {}, []
             now = datetime.now(UTC)
             versions = version_status.evaluate_all(snapshot, now)
+            queue = {provider: {'due': 0, 'selected': 0, 'completed': 0, 'fresh': 0,
+                                'failed_or_partial': 0, 'discarded': 0, 'oldest_deadline': None}
+                     for provider in options['enabled']}
             for name, version in versions.items():
                 observations[name] = {}
                 for provider in options['enabled']:
@@ -337,6 +375,12 @@ def collect(config, config_path, db, *, io=None):
                                                         else retain_current(proposed, previous))
                         if (policy.due(previous, proposed['fingerprint'], now)
                                 or pending):
+                            counts = queue[provider]
+                            counts['due'] += 1
+                            timing = policy.deadline(previous) if same and not pending else None
+                            if timing and timing[1] <= now:
+                                oldest = counts['oldest_deadline']
+                                counts['oldest_deadline'] = min(oldest, timing[1]) if oldest else timing[1]
                             jobs.append((previous.get('attempted_at', '') if same else '', provider, name, proposed, previous, policy))
             # Retry failures fairly; never let a bad first package monopolize batches.
             jobs.sort(key=lambda row: row[:3])
@@ -349,15 +393,21 @@ def collect(config, config_path, db, *, io=None):
                     if len(selected_jobs) == options['batch_size']:
                         break
                     selected_jobs.append(queues[provider].popleft())
+                    queue[provider]['selected'] += 1
                     if not queues[provider]:
                         del queues[provider]
+            completed = {}
+            for counts in queue.values():
+                deadline = counts['oldest_deadline']
+                counts['oldest_deadline'] = deadline.isoformat() if deadline else None
             catalog = {mid: {'title': getattr(REGISTRY[mid], 'TITLE', mid)} for mid in options['enabled']}
             dependency_packages = config.get('openruyi', {}).get('dependencies', {})
             dependency_environments = config.get('openruyi', {}).get('dependency_environments', {})
             def publish():
+                nonlocal previous_snapshot
                 with state.writer_lock(db, timeout=60):
                     cfg.require_unchanged(config, config_path)
-                    previous_snapshot = state.read_cached(db)
+                    previous_snapshot = state.read_cached(db, previous_snapshot)
                     latest = previous_snapshot[0]
                     if latest.get('obs') != snapshot.get('obs'):
                         raise ValueError('monitor source scope changed during collection')
@@ -378,16 +428,19 @@ def collect(config, config_path, db, *, io=None):
                                 # Keep the original check time; rebind only identical query inputs.
                                 valid[name][provider] = {**fact, 'subject': expected['subject'],
                                                         'input_status': 'pending', 'input_note': None}
+                    metrics = ({'started_at': now.isoformat(), 'providers': refresh_counts(queue, completed, valid)}
+                               if selected_jobs else latest.get('monitor_refresh'))
                     if (latest.get('monitors') == valid and latest.get('monitor_catalog') == catalog and
                             latest.get('dependency_packages', {}) == dependency_packages and
                             latest.get('dependency_environments', {}) == dependency_environments and
-                            latest.get('monitor_stale_after_seconds') == options['stale_after_seconds']):
+                            latest.get('monitor_stale_after_seconds') == options['stale_after_seconds'] and
+                            latest.get('monitor_refresh') == metrics):
                         return latest
-                    result = state.merge(latest, 'monitors', {'monitors': valid, 'monitor_catalog': catalog,
+                    result = state.commit_monitors(db, {'monitors': valid, 'monitor_catalog': catalog,
                         'dependency_packages': dependency_packages,
                         'dependency_environments': dependency_environments,
-                        'monitor_stale_after_seconds': options['stale_after_seconds']})
-                    state.commit(db, result, previous=previous_snapshot)
+                        'monitor_stale_after_seconds': options['stale_after_seconds'],
+                        'monitor_refresh': metrics}, previous=previous_snapshot)
                 return result
             # Publish input invalidation and completed checks without waiting for
             # the slowest provider; coalesce writes just like upstream collection.
@@ -396,12 +449,26 @@ def collect(config, config_path, db, *, io=None):
                 return result
             last_published = 0.0
             unpublished = False
+            batches = defaultdict(list)
+            for _, provider, name, proposed, previous, policy in selected_jobs:
+                if getattr(REGISTRY[provider], 'prepare', None):
+                    batches[provider].append((name, proposed, previous, policy))
+            prepared = {}
+            for provider, batch in batches.items():
+                try:
+                    prepared[provider] = getattr(REGISTRY[provider], 'prepare')(batch, io)
+                except Exception as error:
+                    # A failed provider preflight must not prevent other providers from running.
+                    prepared[provider] = dict.fromkeys((name for name, *_ in batch), error)
             with ThreadPoolExecutor(max_workers=options['workers'], thread_name_prefix='monitor') as pool:
-                pending = {pool.submit(execute, provider, proposed, io, previous, schedule=policy): (name, provider)
+                pending = {pool.submit(execute, provider, proposed, io, previous, schedule=policy,
+                                       prepared=prepared.get(provider, {}).get(name)): (name, provider, previous)
                            for _, provider, name, proposed, previous, policy in selected_jobs}
                 for future in as_completed(pending):
-                    name, provider = pending[future]
-                    observations[name][provider] = future.result()
+                    name, provider, previous = pending[future]
+                    fact = future.result()
+                    observations[name][provider] = fact
+                    completed[name, provider] = fact, previous
                     unpublished = True
                     if time.monotonic() - last_published >= 5:
                         result = publish()

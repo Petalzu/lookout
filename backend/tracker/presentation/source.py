@@ -15,9 +15,20 @@ def source_sections(result, links):
             title='Not declared' if data['buildsystem_status'] == 'not_declared' else 'Not observed')))
     description = meta.get('description')
     notes = [description] if description and description != meta.get('summary') else []
-    sections = [Section(placement='lead', id=result['id'], title='', fields=fields)] if fields else []
-    if notes:
-        sections.append(Section(id=result['id'] + '-description', title='Description', notes=notes))
+    sections = [Section(placement='lead', id=result['id'], title='', fields=fields, notes=notes)] if fields or notes else []
+    if evidence := data.get('tests_disabled'):
+        reason = {
+            'absent': 'No %check stage for riscv64.',
+            'empty': 'The riscv64 %check section is empty after expansion.',
+            'comments': 'The riscv64 %check section contains only comments.',
+        }[evidence['reason']]
+        if option := evidence.get('option'):
+            reason += f" Enabling {option} at SPEC line {evidence['line']} restores commands."
+        else:
+            reason += f" The %check replacement at SPEC line {evidence['line']} suppresses the BuildSystem check."
+        if evidence.get('x86_64') == 'nonempty':
+            reason += ' The x86_64 section contains commands.'
+        sections.append(Section(id='tests-disabled', title='Packaging tests', notes=[reason], excerpt=evidence.get('excerpt')))
     return sections
 
 

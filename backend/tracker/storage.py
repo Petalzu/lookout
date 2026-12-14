@@ -1,9 +1,10 @@
 """SQLite row storage; public snapshots are assembled views, not database blobs."""
 import hashlib
 import json
+import math
 import sqlite3
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -37,8 +38,28 @@ def validate(snapshot) -> Snapshot:
     return snapshot
 
 
-def pack(snapshot, previous=None):
+def validate_json(value):
+    """Reject lossy JSON values and ambiguous object keys."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError('snapshot object keys must be strings')
+            validate_json(item)
+    elif isinstance(value, list):
+        for item in value:
+            validate_json(item)
+    elif value is not None and not isinstance(value, (str, bool, int, float)):
+        raise ValueError('snapshot contains a non-JSON value')
+    elif isinstance(value, float) and not math.isfinite(value):
+        raise ValueError('snapshot contains a non-finite number')
+
+
+def pack(snapshot):
     validate(snapshot)
+    try:
+        validate_json(snapshot)
+    except RecursionError:
+        raise ValueError('snapshot is cyclic or too deeply nested') from None
     metadata = {key: value for key, value in snapshot.items() if key not in DEPTH}
     sections, records = {}, {}
     for section, depth in DEPTH.items():
@@ -48,19 +69,16 @@ def pack(snapshot, previous=None):
         if not isinstance(values, dict):
             raise ValueError('snapshot collection is not a mapping: ' + section)
         sections[section] = []
-        prior = (previous or {}).get(section, {})
         for subject, value in values.items():
             if depth == 1:
-                records[section, subject, ''] = None if subject in prior and value == prior[subject] else encode(value)
+                records[section, subject, ''] = encode(value)
             else:
                 if not isinstance(value, dict):
                     raise ValueError('snapshot subject is not a mapping: ' + section)
                 if not value:
                     sections[section].append(subject)
                 for slot, observation in value.items():
-                    old = prior.get(subject, {})
-                    records[section, subject, slot] = (None if slot in old and observation == old[slot]
-                                                      else encode(observation))
+                    records[section, subject, slot] = encode(observation)
     header = encode(dict(storage=FORMAT, snapshot=metadata, sections=sections))
     return header, records
 
@@ -100,13 +118,11 @@ def _preserve_clock(conn, records, snapshot):
     if (('components', 'builds', '') not in builds
             or any(fact.get('error') or any(fact.get(k) != stamp for k in stamps) for fact in builds.values())):
         return None
-    if all(records[key] is None for key in builds):
-        return stamp
     for section, subject, slot, payload in conn.execute(
             "SELECT section, subject, slot, payload FROM snapshot_records "
             "WHERE section='builds' OR (section='components' AND subject='builds')"):
         key = section, subject, slot
-        if key in builds and records[key] is not None:
+        if key in builds:
             old = json.loads(payload)
             if {k: v for k, v in old.items() if k not in stamps} == {
                     k: v for k, v in builds[key].items() if k not in stamps}:
@@ -129,48 +145,153 @@ def _write(conn, header, records, snapshot):
         if old.get(key) != digest:
             changed.append((*key, payload, digest, revision))
     removed = old.keys() - records.keys()
+    return _publish(conn, header, changed, removed, revision, stamp)
+
+
+def _publish(conn, header, changed, removed, revision, stamp):
     conn.executemany('DELETE FROM snapshot_records WHERE section=? AND subject=? AND slot=?', removed)
-    conn.executemany('''INSERT INTO snapshot_records VALUES (?, ?, ?, ?, ?, ?)
+    conn.executemany('''INSERT INTO snapshot_records (section, subject, slot, payload, digest, revision)
+        VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(section, subject, slot) DO UPDATE SET
         payload=excluded.payload, digest=excluded.digest, revision=excluded.revision''', changed)
     conn.execute('INSERT INTO snapshot VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload', (header,))
     conn.execute('INSERT OR REPLACE INTO snapshot_clock VALUES (1, ?, ?)', (revision, stamp))
-    conn.execute(f'PRAGMA user_version={FORMAT}')
     return dict(changed_records=len(changed), deleted_records=len(removed),
                 serialized_bytes=len(header.encode()) + sum(len(row[3].encode()) for row in changed))
 
 
-def commit(db, snapshot, *, previous=None):
-    header, records = pack(snapshot, previous[0] if previous else None)
-    db = Path(db)
-    db.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(db, timeout=10)) as conn:
-        conn.execute('PRAGMA journal_mode=DELETE')
+@contextmanager
+def _write_transaction(db, *, create=False):
+    uri = Path(db).resolve().as_uri() + ('?mode=rwc' if create else '?mode=rw')
+    with closing(sqlite3.connect(uri, uri=True, timeout=10, autocommit=True)) as conn:
         conn.execute('PRAGMA synchronous=FULL')
+        conn.execute('PRAGMA trusted_schema=OFF')
         conn.execute('BEGIN IMMEDIATE')
         try:
-            version = conn.execute('PRAGMA user_version').fetchone()[0]
-            exists = conn.execute("SELECT 1 FROM sqlite_master WHERE name='snapshot'").fetchone()
-            if version != FORMAT and (version != 0 or exists):
-                raise ValueError('database migration required; use deploy/migrate-state.py before starting collectors')
-            _create(conn)
-            if previous is not None:
-                clock = conn.execute('SELECT revision, build_checked_at FROM snapshot_clock WHERE id=1').fetchone()
-                revision = previous[1]
-                expected = (revision.token, revision.build_stamp) if revision else None
-                if clock != expected:
-                    raise ValueError('snapshot changed since read; refusing stale incremental write')
-            result = _write(conn, header, records, snapshot)
-            conn.commit()
-            return result
+            yield conn
+            conn.execute('COMMIT')
         except BaseException:
-            conn.rollback()
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
             raise
+
+
+@contextmanager
+def _transaction(db, previous):
+    db = Path(db)
+    db.parent.mkdir(parents=True, exist_ok=True)
+    with _write_transaction(db, create=previous is None or previous[1] is None) as conn:
+        version = conn.execute('PRAGMA user_version').fetchone()[0]
+        if version == 0 and not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='snapshot'").fetchone():
+            _create(conn)
+            conn.execute(f'PRAGMA user_version={FORMAT}')
+        elif version != FORMAT:
+            raise ValueError('database migration required; use deploy/migrate-state.py before starting collectors')
+        clock = conn.execute('SELECT revision, build_checked_at FROM snapshot_clock WHERE id=1').fetchone()
+        if version == FORMAT and clock is None:
+            raise ValueError('snapshot clock row is missing')
+        revision = previous[1] if previous is not None else None
+        expected = (revision.token, revision.build_stamp) if revision else None
+        if clock != expected:
+            raise ValueError('snapshot changed since read; refusing stale incremental write')
+        yield conn, clock
+
+
+def update_build_clock(db, stamp, revision):
+    with _write_transaction(db) as conn:
+        updated = conn.execute(
+            'UPDATE snapshot_clock SET build_checked_at=? WHERE id=1 AND revision=? AND build_checked_at IS ?',
+            (stamp, revision.token, revision.build_stamp))
+        if updated.rowcount != 1:
+            raise ValueError('snapshot changed since read; refusing stale heartbeat')
+
+
+def commit(db, snapshot, *, previous=None):
+    header, records = pack(snapshot)
+    with _transaction(db, previous) as (conn, _):
+        return _write(conn, header, records, snapshot)
+
+
+def _same_json(left, right):
+    """Equality for stored values, including the JSON spelling of numeric types."""
+    if left is right:
+        return True
+    if isinstance(left, str) and isinstance(right, str):
+        return left == right
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_same_json(value, right[key]) for key, value in left.items())
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_same_json(a, b) for a, b in zip(left, right, strict=True))
+    if isinstance(left, float) and left == right == 0:
+        return math.copysign(1, left) == math.copysign(1, right)
+    return left == right
+
+
+def _section_delta(section, before, after, revision):
+    if not isinstance(after, dict):
+        raise ValueError('snapshot collection is not a mapping: ' + section)
+    nested = DEPTH[section] == 2
+    changed, removed, empty = [], [], []
+    for subject, value in after.items():
+        if not isinstance(subject, str) or (nested and not isinstance(value, dict)):
+            raise ValueError('invalid snapshot subject: ' + section)
+        if subject in before and value is before[subject]:
+            if nested and not value:
+                empty.append(subject)
+            continue
+        entries = value if nested else {'': value}
+        prior = before.get(subject, {}) if nested else ({'': before[subject]} if subject in before else {})
+        if nested and not entries:
+            empty.append(subject)
+        removed.extend((section, subject, slot) for slot in prior.keys() - entries.keys())
+        for slot, fact in entries.items():
+            if not isinstance(slot, str):
+                raise ValueError('invalid snapshot slot: ' + section)
+            if slot in prior and _same_json(fact, prior[slot]):
+                continue
+            validate_json(fact)
+            payload = encode(fact)
+            digest = hashlib.sha256(payload.encode()).hexdigest()
+            changed.append((section, subject, slot, payload, digest, revision))
+    for subject in before.keys() - after.keys():
+        removed.extend((section, subject, slot) for slot in (before[subject] if nested else ('',)))
+    return changed, removed, empty
+
+
+def commit_sections(db, fields, *, previous):
+    """Replace only supplied sections and metadata against a freshly read base."""
+    base, expected = previous
+    if expected is None:
+        raise ValueError('incremental publication requires a prepared snapshot')
+    revision = uuid.uuid4().hex
+    changed, removed, sections, metadata = [], [], {}, {}
+    for key, value in fields.items():
+        if key not in DEPTH:
+            metadata[key] = value
+            continue
+        puts, deletes, sections[key] = _section_delta(key, base.get(key, {}), value, revision)
+        changed.extend(puts)
+        removed.extend(deletes)
+    validate_json(metadata)
+    with _transaction(db, previous) as (conn, clock):
+        saved = conn.execute('SELECT payload FROM snapshot WHERE id=1').fetchone()
+        if saved is None or clock is None:
+            raise ValueError('snapshot header or clock row is missing')
+        header = json.loads(saved[0])
+        if header.get('storage') != FORMAT:
+            raise ValueError('snapshot payload is invalid')
+        header['sections'].update(sections)
+        header['snapshot'].update(metadata, generation=base['generation'] + 1)
+        return _publish(conn, encode(header), changed, removed, revision, clock[1])
 
 
 def read(db, previous: tuple[Snapshot, Revision | None] | None = None) -> tuple[Snapshot, Revision, str | None]:
     """Capture rows in one read transaction, then decode after releasing its lock."""
-    with closing(sqlite3.connect(Path(db).resolve().as_uri() + '?mode=ro', uri=True, timeout=10)) as conn:
+    with closing(sqlite3.connect(Path(db).resolve().as_uri() + '?mode=ro', uri=True, timeout=10,
+                                 autocommit=True)) as conn:
         conn.execute('BEGIN')
         version = conn.execute('PRAGMA user_version').fetchone()[0]
         if version not in (0, 2, 3, FORMAT):
@@ -210,11 +331,16 @@ def read(db, previous: tuple[Snapshot, Revision | None] | None = None) -> tuple[
         return header, Revision(token, build_stamp=stamp), stamp
     snapshot, sections = _unpack_header(header, version)
     for section, empty in sections.items():
+        if (not isinstance(empty, list) or any(not isinstance(name, str) for name in empty)
+                or len(empty) != len(set(empty)) or (DEPTH[section] == 1 and empty)):
+            raise ValueError('snapshot empty subjects are invalid')
         snapshot[section] = {name: {} for name in empty}
     for key in revisions:
         section, subject, slot = key
         if section not in sections:
             raise ValueError('observation has no collection')
+        if (DEPTH[section] == 1 and slot != '') or subject in sections[section]:
+            raise ValueError('observation conflicts with collection shape')
         if key in payloads:
             value = json.loads(payloads[key])
         else:
@@ -236,46 +362,36 @@ def migrate(db):
     The caller must stop collectors and create a verified backup first. Readers
     can inspect the old format; ordinary writes never migrate it implicitly.
     """
-    path = Path(db)
-    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=rw', uri=True, timeout=10)) as conn:
-        conn.execute('PRAGMA journal_mode=DELETE')
-        conn.execute('PRAGMA synchronous=FULL')
-        conn.execute('BEGIN IMMEDIATE')
-        try:
-            version = conn.execute('PRAGMA user_version').fetchone()[0]
-            if version == FORMAT:
-                conn.rollback()
-                return False
-            if version in (2, 3):
-                row = conn.execute('SELECT payload FROM snapshot WHERE id=1').fetchone()
-                clock = conn.execute('SELECT revision FROM snapshot_clock WHERE id=1').fetchone()
-                if row is None or clock is None:
-                    raise ValueError('snapshot or clock row is missing')
-                header = json.loads(row[0])
-                _, sections = _unpack_header(header, version)
-                if any(section not in sections for section, in conn.execute(
-                        'SELECT DISTINCT section FROM snapshot_records')):
-                    raise ValueError('observation has no collection')
-                header['storage'] = FORMAT
-                conn.execute('UPDATE snapshot SET payload=? WHERE id=1', (encode(header),))
-                conn.execute('UPDATE snapshot_clock SET revision=? WHERE id=1', (uuid.uuid4().hex,))
-                conn.execute(f'PRAGMA user_version={FORMAT}')
-                conn.commit()
-                return True
-            if version != 0:
-                raise ValueError('unsupported database storage version')
+    with _write_transaction(db) as conn:
+        version = conn.execute('PRAGMA user_version').fetchone()[0]
+        if version == FORMAT:
+            return False
+        if version in (2, 3):
             row = conn.execute('SELECT payload FROM snapshot WHERE id=1').fetchone()
-            clock = conn.execute('SELECT revision, build_checked_at FROM snapshot_clock WHERE id=1').fetchone()
+            clock = conn.execute('SELECT revision FROM snapshot_clock WHERE id=1').fetchone()
             if row is None or clock is None:
                 raise ValueError('snapshot or clock row is missing')
-            snapshot = json.loads(row[0])
-            header, records = pack(snapshot)
-            _create(conn)
-            _write(conn, header, records, snapshot)
-            # Heartbeats are observations too; migration must not erase their time.
-            conn.execute('UPDATE snapshot_clock SET build_checked_at=? WHERE id=1', (clock[1],))
-            conn.commit()
+            header = json.loads(row[0])
+            _, sections = _unpack_header(header, version)
+            if any(section not in sections for section, in conn.execute(
+                    'SELECT DISTINCT section FROM snapshot_records')):
+                raise ValueError('observation has no collection')
+            header['storage'] = FORMAT
+            conn.execute('UPDATE snapshot SET payload=? WHERE id=1', (encode(header),))
+            conn.execute('UPDATE snapshot_clock SET revision=? WHERE id=1', (uuid.uuid4().hex,))
+            conn.execute(f'PRAGMA user_version={FORMAT}')
             return True
-        except BaseException:
-            conn.rollback()
-            raise
+        if version != 0:
+            raise ValueError('unsupported database storage version')
+        row = conn.execute('SELECT payload FROM snapshot WHERE id=1').fetchone()
+        clock = conn.execute('SELECT revision, build_checked_at FROM snapshot_clock WHERE id=1').fetchone()
+        if row is None or clock is None:
+            raise ValueError('snapshot or clock row is missing')
+        snapshot = json.loads(row[0])
+        header, records = pack(snapshot)
+        _create(conn)
+        _write(conn, header, records, snapshot)
+        conn.execute(f'PRAGMA user_version={FORMAT}')
+        # Heartbeats are observations too; migration must not erase their time.
+        conn.execute('UPDATE snapshot_clock SET build_checked_at=? WHERE id=1', (clock[1],))
+        return True

@@ -10,6 +10,9 @@ import type {ListingDocument} from '../lib/document';
 import NavigationMenu from '../components/document/NavigationMenu.astro';
 const {data, status} = Astro.locals.listing ?? await api<ListingDocument>('/api/ui/packages' + Astro.url.search);
 if (!data) Astro.response.status = status === 422 ? 422 : 503;
+const hasSelection = data && [...data.controls.navigation, ...data.controls.choice_rows,
+  ...data.table.columns.flatMap(column => column.navigation)]
+  .some(menu => menu.selection && menu.choices.some(choice => choice.selected));
 ---
 <Base result={data || undefined} dataStatus={data?.data_status}>
   {data ? <section class="listing" aria-label="Package list">
@@ -19,11 +22,13 @@ if (!data) Astro.response.status = status === 422 ? 422 : 503;
       <Controls controls={data.controls}/>
       {data.notices.map(notice => <p class="notice">{notice}</p>)}
       <div class="results-toolbar">
-        <span class="result-count">{data.total} {data.total === 1 ? 'package' : 'packages'} · page {data.page} / {data.pages}</span>
-        <Pagination page={data} label="Pages above results"/>
-        <Search controls={data.controls}/>
+        <Search controls={data.controls} clear={Boolean(hasSelection || data.controls.query || data.controls.active.length)}/>
+        <div class="results-summary">
+          <span class="result-count">{data.total} {data.total === 1 ? 'package' : 'packages'} · page {data.page} / {data.pages}</span>
+          <Pagination page={data} label="Pages above results"/>
+        </div>
       </div>
-      <Table table={data.table}/>
+      <Table table={data.table} listingQuery={Astro.url.search}/>
       {data.pagination.length > 0 && <div class="results-toolbar"><Pagination page={data} label="Pages below results"/></div>}
       <div class="collection-meta"><Fields fields={data.meta} compact/></div>
     </section> : <div role="alert" class="notice">{status === 422 ? 'Invalid filter selection.' : 'Snapshot unavailable.'} <a href="/">Packages</a></div>}

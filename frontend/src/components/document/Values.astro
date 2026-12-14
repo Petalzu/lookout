@@ -1,11 +1,12 @@
 ---
 import Icon from './Icon.astro';
 import {safeHref, type Text} from '../../lib/document';
-interface Props {values: Text[]}
-const {values} = Astro.props;
+import {packageHref} from '../../lib/listing-return';
+interface Props {values: Text[]; listingQuery?: string}
+const {values, listingQuery} = Astro.props;
 ---
 {values.map(value => {
-  const href = safeHref(value.href);
+  const href = packageHref(safeHref(value.href), listingQuery);
   const Tag = href ? 'a' : value.kind === 'time' ? 'time' : 'span';
   return <Tag href={href} title={value.title || undefined} aria-label={value.aria_label || undefined}
     class:list={['value', `value-${value.kind}`, `tone-${value.tone}`]}

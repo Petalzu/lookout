@@ -103,6 +103,8 @@ def _condition_label(condition: Condition, payload) -> str:
     if kind == 'build':
         target = next((t['label'] for t in payload['targets'] if t['id'] == identifier), identifier)
         return target + ': ' + build_status.label(value)
+    if kind == 'failure':
+        return titles.get(identifier, identifier) + ': ' + value
     if kind in ('check', 'retained'):
         return titles.get(identifier, identifier) + ': ' + (
             'Retained' if kind == 'retained' else
@@ -164,4 +166,4 @@ def listing_controls(payload, query, focus, links):
     active.extend(Choice(label=_condition_label(c, payload), href=links.toggle(*c.identity))
         for c in links.filters.conditions if c.identity not in visible)
     return Controls(query=query.get('q', ''), hidden=hidden, choice_rows=rows, navigation=navigation,
-        active=active, reset=links.to(filters={}))
+        active=active, reset=links.to(filters={}, q=''))

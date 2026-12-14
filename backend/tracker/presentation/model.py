@@ -103,6 +103,7 @@ class Section(DocumentModel):
     table: Table | None = None
     entries: list[Entry] = []
     notes: list[str] = []
+    excerpt: str | None = None
 
 
 class Parameter(DocumentModel):
@@ -121,6 +122,7 @@ class Controls(DocumentModel):
 
 
 class ListingDocument(DocumentModel):
+    theme_revision: str = ''
     schema_version: Literal[1] = 1
     title: str
     navigation: Navigation
@@ -136,10 +138,12 @@ class ListingDocument(DocumentModel):
 
 
 class DetailDocument(DocumentModel):
+    theme_revision: str = ''
     schema_version: Literal[1] = 1
     title: str
     subtitle: str | None = None
     identity: list[Text] = []
+    signals: list[Text] = []
     links: list[Text] = []
     context: list[Section] = []
     sections: list[Section]
@@ -153,4 +157,5 @@ class Palette(DocumentModel):
 
 
 class DocumentTheme(DocumentModel):
+    revision: str
     appearances: dict[str, Palette] = {}

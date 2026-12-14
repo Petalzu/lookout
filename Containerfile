@@ -49,6 +49,8 @@ ARG RELEASE_VERSION="development"
 COPY backend/pyproject.toml /build/pyproject.toml
 COPY scripts/stamp-release-version.py /build/stamp-release-version.py
 RUN /opt/venv/bin/python /build/stamp-release-version.py /build/pyproject.toml "$RELEASE_VERSION"
+ARG SOURCE_REVISION=""
+RUN printf '%s\n' "$SOURCE_REVISION" > /build/source-revision
 
 # ---- runtime stage --------------------------------------------------------
 FROM ${FEDORA_IMAGE} AS runtime-system
@@ -76,6 +78,7 @@ COPY --from=python-builder /opt/venv/ /opt/venv/
 WORKDIR /app
 COPY backend/ /app/backend/
 COPY --from=application-metadata /build/pyproject.toml /app/backend/pyproject.toml
+COPY --from=application-metadata /build/source-revision /app/backend/source-revision
 COPY config/ /app/config/
 COPY deploy/ /app/deploy/
 COPY LICENSE /app/LICENSE

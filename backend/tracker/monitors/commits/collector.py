@@ -339,14 +339,9 @@ def collect(config, db, *, repositories=None, now=None):
             evidence = {key: value for key, value in evidence.items() if key in packages}
             fields = dict(commits_records=records, commits_scans=scans, commits_evidence=evidence,
                           commits_batches=valid_batches)
-            result = state.merge(latest, 'commits', fields, components)
             valid_components = {'commits:' + key for key in active_repositories}
             valid_components.update('commits:package:' + key for key in packages)
-            for key in list(result['components']):
-                if key.startswith('commits:') and key not in valid_components:
-                    del result['components'][key]
-            if {key: value for key, value in result.items() if key != 'generation'} == {
-                    key: value for key, value in latest.items() if key != 'generation'}:
-                return latest
-            state.commit(db, result, previous=previous)
-            return result
+            for key in valid_components:
+                if key in latest['components']:
+                    components.setdefault(key, latest['components'][key])
+            return state.commit_evidence(db, fields, components, previous=previous)

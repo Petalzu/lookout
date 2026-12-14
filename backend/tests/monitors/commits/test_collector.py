@@ -312,7 +312,7 @@ def test_current_source_archive_tag_binds_only_the_current_side(package, monkeyp
     archive = 'https://example.org/repo/archive/refs/tags/v3.9.0.tar.gz'
     snapshot = state.read(db)
     snapshot['specs']['binutils']['metadata']['sources'][0]['url'] = archive
-    state.commit(db, snapshot)
+    state.commit(db, snapshot, previous=state.read_cached(db))
     mappings = config['packages']['binutils']['monitors']['commits']['mappings']
     mappings['3.9.0'].update(source_url=archive, ref=mapping_ref)
     mappings['3.10.0'] = dict(mappings['3.9.0'], ref=None, source_url='https://example.org/upgrade.tar.xz')
@@ -393,7 +393,7 @@ def test_rule_failure_is_local_to_one_package(package, monkeypatch):
     latest = state.read(db)
     latest['specs']['foo3'] = deepcopy(latest['specs']['binutils'])
     latest['specs']['foo3']['head'] = 'd' * 40
-    state.commit(db, latest)
+    state.commit(db, latest, previous=state.read_cached(db))
     policy = deepcopy(config['packages']['binutils']['monitors']['commits'])
     policy['rules'][0]['id'] = 'bad-rule'
     config['packages']['foo3']['monitors'] = {'commits': policy}
@@ -418,7 +418,7 @@ def test_retained_commit_filter_is_the_same_evidence_as_detail(package):
     config, db, repo, _, _ = package
     result = collect(config, db, repositories={'fixture': repo})
     result['commits_batches']['binutils']['active']['entries'][0]['sides']['current']['retained'] = True
-    state.commit(db, result)
+    state.commit(db, result, previous=state.read_cached(db))
     with ProjectedClient(create_app(db)) as client:
         listing = client.get('/api/v2/packages?monitor=commits&select=retained:commits=yes').json()
         assert listing['total'] == listing['retained_count'] == 1
@@ -497,7 +497,7 @@ def test_old_method_manifest_is_readable_but_not_reused(strict_package, monkeypa
     side = old['commits_batches']['binutils']['active']['entries'][0]['sides']['current']
     if previous_method == 1:
         side.pop('strict_manifest')  # v1 predates persisted strict manifests.
-    state.commit(db, old)
+    state.commit(db, old, previous=state.read_cached(db))
     assert page(old, 'binutils')['check']['status'] == 'input_changed'
     with ProjectedClient(create_app(db)) as client:
         response = client.get('/api/v2/packages/binutils/commits')
@@ -552,7 +552,7 @@ def test_history_with_batch_shares_summary_check_times_and_staleness(package, co
     observed = datetime.fromisoformat(STAMP)
     seeded = state.read(db)
     seeded['tracks']['binutils'].update(version='3.9.0', fetched_at=STAMP, attempted_at=STAMP)
-    state.commit(db, seeded)
+    state.commit(db, seeded, previous=state.read_cached(db))
     # Expire commit evidence while source/upstream facts and release eligibility stay fixed.
     config['commits']['stale_after_seconds'] = 7200
     snapshot = collect(config, db, repositories={'fixture': repo}, now=STAMP)
@@ -628,7 +628,7 @@ def test_publication_rejects_changed_inputs(package, monkeypatch, changed_input)
                 latest['tracks']['binutils']['source'] = {'source': 'github', 'github': 'other/repository'}
             else:
                 config['commits']['max_findings'] = 2
-            state.commit(db, latest)
+            state.commit(db, latest, previous=state.read_cached(db))
         return original(value)
 
     monkeypatch.setattr(repo, 'read_commit', change)

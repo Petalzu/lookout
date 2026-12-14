@@ -27,18 +27,19 @@ def source_snapshot():
 
 def source_client(tmp_path, snapshot):
     database = tmp_path / 'state.sqlite3'
-    state.commit(database, snapshot)
+    state.commit(database, snapshot, previous=state.read_cached(database))
     return ProjectedClient(create_app(database))
 
 
 @pytest.mark.parametrize('failed_count', [0, 1, 2])
-def test_readiness_accounts_for_source_check_failures(tmp_path, source_snapshot, failed_count):
+def test_source_check_failures_do_not_degrade_the_service(tmp_path, source_snapshot, failed_count):
     for name in list(source_snapshot['specs'])[:failed_count]:
         source_snapshot['specs'][name].update(metadata=None, error='SPEC input rejected')
     client = source_client(tmp_path, source_snapshot)
     response = client.get('/readyz')
     assert response.status_code == 200
-    assert response.json()['status'] == ('degraded' if failed_count else 'ready')
+    assert response.json()['status'] == 'ready'
+    assert response.json()['reasons'] == []
     status = client.get('/api/v2/status').json()
     assert status['source_versions'] == 2 - failed_count
     assert status['errors'] == ([f'Source checks failed for {failed_count} of 2 packages'] if failed_count else [])
@@ -75,3 +76,28 @@ def test_cli_and_api_count_effective_source_not_obs(tmp_path, source_snapshot, m
     cli = json.loads(capsys.readouterr().out)
     status = client.get('/api/v2/status').json()
     assert cli['source_versions'] == status['source_versions'] == (2 if metadata else 1)
+
+@pytest.mark.parametrize(('stamp', 'command_error', 'reasons'), [
+    ('recent', None, []),
+    ('old', None, ['nvchecker:stale']),
+    (None, None, ['nvchecker:pending']),
+    ('recent', 'nvchecker process failed', ['nvchecker:failed']),
+])
+def test_upstream_readiness_does_not_follow_global_generation(
+        tmp_path, source_snapshot, stamp, command_error, reasons):
+    now = source_snapshot['last_attempt']
+    source_snapshot.update(generation=20000, native_ids=['current', 'unavailable'])
+    source_snapshot['components']['nvchecker'] = {
+        'attempted_at': now, 'error': 'some upstream tracks failed', 'command_error': command_error}
+    if stamp:
+        source_snapshot['tracks']['current'] = {
+            'version': '1', 'fetched_at': now if stamp == 'recent' else '2000-01-01T00:00:00+00:00'}
+    source_snapshot['tracks']['unavailable'] = {'attempted_at': now, 'error': 'fixture HTTP 404'}
+    client = source_client(tmp_path, source_snapshot)
+    ready = client.get('/readyz')
+    assert ready.status_code == 200
+    assert ready.json()['reasons'] == reasons
+    assert ready.json()['status'] == ('degraded' if reasons else 'ready')
+    status = client.get('/api/v2/status').json()
+    assert status['upstream_updated_at'] is None
+    assert 'some upstream tracks failed' in status['errors']

@@ -18,11 +18,35 @@ import httpx
 from tracker.providers.http import USER_AGENT, read_response
 
 
+def valid_validator(value):
+    return isinstance(value, str) and 0 < len(value) <= 1024 and value.isascii() and value.isprintable()
+
+
+class ProviderCooldown(ValueError):
+    """The upstream host is still within its Retry-After window."""
+
+
+class CachedProviderFailure(ValueError):
+    def __init__(self, reason):
+        super().__init__('provider request failed earlier in this run')
+        self.reason = reason
+
+
+def failure_code(error):
+    if isinstance(error, CachedProviderFailure):
+        return error.reason
+    if isinstance(error, ProviderCooldown):
+        return 'provider_cooldown'
+    if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 429:
+        return 'provider_rate_limited'
+    return type(error).__name__
+
+
 class IO:
     """Share request results and host pacing within one collection batch.
 
-    Successful responses may survive in the disk cache; failures and Retry-After
-    cooldowns live only in this instance. Injected clients remain caller-owned
+    Successful responses and host Retry-After deadlines may survive on disk.
+    Individual request failures are memoized only for this batch. Injected clients remain caller-owned
     and must disable redirects and configure finite transport timeouts. Close
     this owner only after its worker requests have finished.
     """
@@ -78,20 +102,40 @@ class IO:
     def for_hosts(self, hosts, *, max_age=None):
         return ProviderIO(self, frozenset(hosts), max_age)
 
+    def cooldown_path(self, host):
+        if self.cache and host:
+            key = hashlib.sha256(host.encode()).hexdigest()
+            return self.cache / 'cooldowns' / key
+        return None
+
+    def restore_cooldown(self, host):
+        if host in self.cooldowns:
+            return
+        path = self.cooldown_path(host)
+        remaining = 0.0
+        if path:
+            try:
+                with path.open('r') as stream:
+                    remaining = float(stream.read(128)) - time.time()
+            except (OSError, ValueError):
+                pass
+        self.cooldowns[host] = time.monotonic() + max(0.0, remaining) if math.isfinite(remaining) else 0
+
     def wait_for_host(self, host, interval):
         if not isinstance(interval, (int, float)) or not math.isfinite(interval) or not 0 <= interval <= 60:
             raise ValueError('invalid provider request interval')
         with self.guard:
             lock = self.host_locks[host]
         with lock:
+            self.restore_cooldown(host)
             if self.cooldowns.get(host, 0) > time.monotonic():
-                raise ValueError('provider requested a cooldown')
+                raise ProviderCooldown('provider requested a cooldown')
             delay = self.next_request.get(host, 0) - time.monotonic()
             if delay > 0:
                 time.sleep(delay)
                 # Another worker may have received Retry-After while we waited.
                 if self.cooldowns.get(host, 0) > time.monotonic():
-                    raise ValueError('provider requested a cooldown')
+                    raise ProviderCooldown('provider requested a cooldown')
             if interval:
                 self.next_request[host] = time.monotonic() + interval
 
@@ -108,6 +152,15 @@ class IO:
         with self.guard:
             deadline = time.monotonic() + max(60, delay)
             self.cooldowns[host] = max(self.cooldowns.get(host, 0), deadline)
+            path = self.cooldown_path(host)
+            if path:
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    temp = path.with_suffix('.tmp')
+                    temp.write_text(str(time.time() + self.cooldowns[host] - time.monotonic()))
+                    temp.replace(path)
+                except OSError:
+                    pass  # In-memory throttling remains in force.
 
     def json(self, method, url, body=None, *, max_age=None, min_interval=0):
         return self._read(method, url, body, max_age=max_age, min_interval=min_interval)
@@ -115,8 +168,12 @@ class IO:
     def text(self, url, *, max_age=None, min_interval=0):
         return self._read('GET', url, None, max_age=max_age, min_interval=min_interval, text=True)
 
-    def _read(self, method, url, body, *, max_age, min_interval, text=False, observed=None):
+    def _read(self, method, url, body, *, max_age, min_interval, text=False, observed=None, accept=None, cache_version=None):
         identity = [method, url, body] + (['text'] if text else [])
+        if accept is not None:
+            identity.append(accept)
+        if cache_version is not None:
+            identity.extend(('version', cache_version))
         key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         with self.guard:
             lock = self.locks[key]
@@ -129,34 +186,56 @@ class IO:
                     if path.is_file() and path.stat().st_size <= 32 * 1024 * 1024:
                         stored = json.loads(path.read_text())
                         # Disk is a disposable success cache, not persistent failure state.
-                        if (isinstance(stored, dict) and set(stored) == {'time', 'data'}
-                                and type(stored['time']) in (int, float)
-                                and math.isfinite(stored['time']) and stored['time'] >= 0):
+                        if (isinstance(stored, dict) and {'time', 'data'} <= stored.keys()
+                                and all(type(stored.get(k, stored['time'])) in (int, float)
+                                        and 0 <= stored.get(k, stored['time']) < math.inf
+                                        for k in ('time', 'validated'))):
                             cached = stored
                 except (OSError, ValueError, OverflowError):
                     # Ignore an unreadable cache entry and fetch from the provider.
                     pass
             ttl = self.ttl if max_age is None else min(self.ttl, max_age)
-            if cached and 0 <= now - cached.get('time', 0) < ttl:
+            if cached and 0 <= now - cached.get('validated', cached['time']) < ttl:
                 self.memory[key] = cached
                 if cached.get('error'):
-                    raise ValueError('provider request failed earlier in this run')
+                    raise CachedProviderFailure(cached['error'])
                 if observed is not None:
-                    observed.append(cached['time'])
+                    observed.append((cached['time'], cached.get('validated', cached['time'])))
                 return cached['data']
             try:
                 host = urlsplit(url).hostname
                 self.wait_for_host(host, min_interval)
                 deadline = time.monotonic() + 30
+                headers = {'User-Agent': USER_AGENT}
+                if method == 'GET' and cached and 'data' in cached:
+                    headers.update(cached.get('validators', {}) if isinstance(cached.get('validators'), dict) else {})
+                    headers = {k: v for k, v in headers.items() if k == 'User-Agent'
+                               or k in ('If-None-Match', 'If-Modified-Since') and valid_validator(v)}
+                conditional = len(headers) > 1
+                if accept is not None:
+                    headers['Accept'] = accept
                 with self.connection() as client, client.stream(
                         method, url, json=body if method == 'POST' else None,
-                        headers={'User-Agent': USER_AGENT}) as response:
+                        headers=headers) as response:
                     if response.status_code in (429, 503):
                         self.defer_host(host, response.headers.get('Retry-After'))
-                    response.raise_for_status()
-                    body_bytes = read_response(response, max_bytes=512 * 1024 if text else 16 * 1024 * 1024, deadline=deadline)
-                data = body_bytes.decode('utf-8') if text else json.loads(body_bytes)
-                cached = {'time': now, 'data': data}
+                    unchanged = conditional and response.status_code == 304
+                    if not unchanged:
+                        response.raise_for_status()
+                    body_bytes = read_response(response, max_bytes=0 if unchanged else (
+                        512 * 1024 if text else 16 * 1024 * 1024), deadline=deadline)
+                    validators = {request: value for source, request in (
+                        ('ETag', 'If-None-Match'), ('Last-Modified', 'If-Modified-Since'))
+                        if method == 'GET' and valid_validator(value := response.headers.get(source))}
+                if unchanged and cached is not None:
+                    data = cached['data']
+                    cached = {**cached, 'validated': now, 'validators': {
+                        **{k: v for k, v in headers.items() if k in ('If-None-Match', 'If-Modified-Since')}, **validators}}
+                else:
+                    data = body_bytes.decode('utf-8') if text else json.loads(body_bytes)
+                    cached = {'time': now, 'data': data}
+                    if validators:
+                        cached['validators'] = validators
                 if path:
                     try:
                         path.parent.mkdir(parents=True, exist_ok=True)
@@ -169,11 +248,11 @@ class IO:
                         pass
                 self.memory[key] = cached
                 if observed is not None:
-                    observed.append(cached['time'])
+                    observed.append((cached['time'], cached.get('validated', cached['time'])))
                 return data
-            except Exception:
+            except Exception as error:
                 # A broken global KEV endpoint must not be retried for every package.
-                self.memory[key] = {'time': now, 'error': True}
+                self.memory[key] = {'time': now, 'error': failure_code(error)}
                 raise
 
 
@@ -189,17 +268,25 @@ class ProviderIO:
         self.today = owner.today
         self.observed = []
 
-    @property
-    def observed_at(self):
-        """Oldest successful response used by this check, including cache hits."""
+    def _oldest(self, clock):
         if self.observed:
-            return datetime.fromtimestamp(min(self.observed), UTC).isoformat(timespec='seconds')
+            return datetime.fromtimestamp(min(stamps[clock] for stamps in self.observed), UTC).isoformat(timespec='seconds')
         return None
 
-    def json(self, method, url, body=None, *, min_interval=0):
+    @property
+    def observed_at(self):
+        """Oldest successful validation of a representation used by this check."""
+        return self._oldest(1)
+
+    @property
+    def content_at(self):
+        """Oldest download time; a conditional 304 never changes this clock."""
+        return self._oldest(0)
+
+    def json(self, method, url, body=None, *, min_interval=0, accept=None, cache_version=None):
         self.validate(method, url)
         return self.owner._read(method, url, body, max_age=self.max_age,
-                                min_interval=min_interval, observed=self.observed)
+                                min_interval=min_interval, observed=self.observed, accept=accept, cache_version=cache_version)
 
     def text(self, url, *, min_interval=0):
         self.validate('GET', url)

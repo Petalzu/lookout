@@ -83,6 +83,11 @@ export interface components {
         /** DetailDocument */
         DetailDocument: {
             /**
+             * Theme Revision
+             * @default
+             */
+            theme_revision: string;
+            /**
              * Schema Version
              * @default 1
              * @constant
@@ -97,6 +102,11 @@ export interface components {
              * @default []
              */
             identity: components["schemas"]["Text"][];
+            /**
+             * Signals
+             * @default []
+             */
+            signals: components["schemas"]["Text"][];
             /**
              * Links
              * @default []
@@ -118,6 +128,8 @@ export interface components {
         };
         /** DocumentTheme */
         DocumentTheme: {
+            /** Revision */
+            revision: string;
             /**
              * Appearances
              * @default {}
@@ -152,6 +164,11 @@ export interface components {
         };
         /** ListingDocument */
         ListingDocument: {
+            /**
+             * Theme Revision
+             * @default
+             */
+            theme_revision: string;
             /**
              * Schema Version
              * @default 1
@@ -277,6 +294,8 @@ export interface components {
              * @default []
              */
             notes: string[];
+            /** Excerpt */
+            excerpt: string | null;
         };
         /** Table */
         Table: {

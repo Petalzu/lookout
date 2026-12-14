@@ -47,11 +47,13 @@ def test_ineligible_publication_is_rejected(field, value, monkeypatch):
 
 
 def test_rate_limit_does_not_fall_back_to_registry(monkeypatch):
+    body = io.BytesIO()
     def limited(*args, **kwargs):
-        raise HTTPError('https://api.github.com', 403, 'rate limit', {}, None)
+        raise HTTPError('https://api.github.com', 403, 'rate limit', {}, body)
     monkeypatch.setattr(publication, 'urlopen', limited)
     with pytest.raises(RuntimeError, match='service unchanged'):
         publication.published_image(REFERENCE, OLD, REVISION, 'checks.yml')
+    assert body.closed
 
 
 @pytest.mark.parametrize('body', [b'{', b'{}', b'{"workflow_runs":null}', b'x' * (publication._MAX_RESPONSE + 1)])

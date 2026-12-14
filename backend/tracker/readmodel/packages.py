@@ -54,7 +54,7 @@ class PackageList:
         for number, row in enumerate(self.rows):
             index['view']['all'].add(number)
             for mid, module in row['monitors'].items():
-                for family in ('check', 'retained', 'findings'):
+                for family in ('check', 'retained', 'findings', 'failure'):
                     dimension = family + ':' + mid
                     if dimension not in index:
                         index[dimension] = defaultdict(set)
@@ -76,8 +76,14 @@ class PackageList:
             if status not in monitor_model.CHECK_GROUPS and members
         } for dimension, options in self.index.items() if dimension.startswith('check:')}
 
+    def failure_groups(self):
+        groups = [{'monitor': dimension.removeprefix('failure:'), 'error': reason, 'packages': len(rows)}
+                  for dimension, options in self.index.items() if dimension.startswith('failure:')
+                  for reason, rows in options.items() if rows]
+        return sorted(groups, key=lambda group: (-group['packages'], group['monitor'], group['error']))
+
     def select(self, *, filters=FilterQuery(), page=1, per_page=100,
-               query=None, monitor=None, findings_only=False, search='name'):
+               query=None, monitor=None, findings_only=False, search='name', pagination_scope=None):
         query = (self.query if query is None else query).strip().casefold()
         monitor = self.monitor if monitor is None else monitor
         scope = {number for number, name in enumerate(self.names) if query in name} if query else self.all
@@ -87,10 +93,13 @@ class PackageList:
                                     if not monitor or mid == monitor)}
         coverage = Evaluation(self.index, scope, filters)
         findings = self.index.get('findings:' + monitor, {}).get('yes', frozenset())
-        selection = (Evaluation(self.index, scope & findings, filters)
+        selection = (coverage.restrict(findings)
                      if findings_only else coverage)
         selected = sorted(selection.matches)
         total = len(selected)
+        # Freshness transitions can change selected rows without advancing the snapshot generation.
+        version = (monitor_model.fingerprint([pagination_scope, [self.rows[n]['name'] for n in selected]])
+                   if pagination_scope is not None else None)
         pages = max(1, (total + per_page - 1) // per_page)
         page = min(page, pages)
 
@@ -111,6 +120,7 @@ class PackageList:
         checks = counts('check:' + monitor, monitor_model.CHECK_GROUPS, evaluation=coverage) if monitor else {}
         return {
             'filters': filters,
+            'pagination_version': version,
             'items': [self.rows[number] for number in selected[(page - 1) * per_page:page * per_page]],
             'total': total, 'page': page, 'per_page': per_page, 'pages': pages,
             'counts': {**counts('view', required=VIEWS), 'all': total},

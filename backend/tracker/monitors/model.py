@@ -32,6 +32,21 @@ CHECK_GROUPS = {
 }
 
 
+class CheckError(ValueError):
+    """A provider failure with a fixed, public reason code."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+def failure_reasons(check):
+    reasons = set(check.get('failures') or [])
+    if reason := check.get('error'):
+        reasons.add(reason)
+    return sorted(reasons)
+
+
 def check_failed(check):
     return check['status'] == 'error' or bool(check.get('failures'))
 

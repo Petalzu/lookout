@@ -30,6 +30,10 @@ style = "important"
 [labels."Advisory"]
 style = "important"
 
+[labels."OSVMatch"]
+text = "OSV match"
+style = "warning"
+
 [labels."KEV"]
 style = "important"
 
@@ -41,6 +45,9 @@ style = "important"
 
 [labels."EOL"]
 style = "important"
+
+[labels."TestsDisabled"]
+style = "warning"
 
 [labels."Out of date"]
 text = "Stale"

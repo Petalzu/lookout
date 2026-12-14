@@ -189,7 +189,7 @@ def test_version_display_uses_decision_not_independent_comparison(snapshot):
     build['source_success'] = False
     values = presentation_values.version_value(pkg)
     assert [value.text for value in values] == ['source.version', '→', 'target.version']
-    assert values[0].tone == 'negative' and values[2].tone == 'positive'
+    assert values[0].tone == 'negative' and values[2].tone == 'normal'
     for relation in ('ahead', 'current', 'unknown', 'not_applicable'):
         version['relation'] = relation
         assert [value.text for value in presentation_values.version_value(pkg)] == ['source.version']
@@ -341,8 +341,8 @@ def test_package_context_and_changelog_remain_visible_without_empty_sections(sna
                            'date': '2026-09-19T01:00:00Z', 'signed_off_by': ['Packager']}]
     document = presentation_pages.detail(pkg)
     context = next(s for s in document.sections if s.id == 'source')
-    assert context.notes == []
-    assert next(s for s in document.sections if s.id == 'source-description').notes == ['Useful description']
+    assert context.placement == 'lead'
+    assert context.notes == ['Useful description']
     assert context.fields[0].values[0].text == 'MIT'
     changelog = next(s for s in document.sections if s.title == 'Changelog')
     assert changelog.entries[0].metadata[0].text == 'Packager'
@@ -469,3 +469,28 @@ def test_repeated_reference_keeps_first_caption_without_rebuilding(monkeypatch):
     monkeypatch.setattr(presentation_evidence, 'text', counted)
     assert presentation_evidence.fact_fields([first, *([later] * 100)]) == expected
     assert len(calls) == 1
+
+
+def test_page_theme_revision_changes_without_observation_changes(snapshot, tmp_path):
+    snapshot['presentation'] = {'buildsystems': {'custom': {'background': '#123456'}}}
+    client, db = client_for(snapshot, tmp_path)
+    paths = ('/api/ui/packages', '/api/ui/packages/binutils')
+    before = [client.get(path).json() for path in paths]
+    revision = client.get('/api/ui/theme').json()['revision']
+    assert all(document['theme_revision'] == revision for document in before)
+    snapshot['presentation']['buildsystems']['custom']['background'] = '#654321'
+    state.commit(db, snapshot, previous=state.read_cached(db))
+    after = [client.get(path).json() for path in paths]
+    newer = client.get('/api/ui/theme').json()['revision']
+    assert newer != revision
+    assert all(document['theme_revision'] == newer for document in after)
+    for old, new in zip(before, after):
+        old.pop('theme_revision')
+        new.pop('theme_revision')
+        assert old == new
+
+
+def test_theme_revision_depends_only_on_emitted_palette():
+    first = {'buildsystems': {'a': {'background': '#123456'}, 'b': {'background': '#654321'}}}
+    reordered = {'buildsystems': {'b': {'background': '#654321'}, 'a': {'background': '#123456', 'icon': 'rust'}}}
+    assert presentation_pages.theme(first) == presentation_pages.theme(reordered)

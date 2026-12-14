@@ -65,7 +65,7 @@ const packages = [
   }]}),
   makePackage('success', {buildsystem: 'custom', buildsystem_status: 'declared', maintenance: [{label:'NewSignal', count:2, stale:false}],
     activity: [{label:'PR', count:2, stale:false}, {label:'Issue', count:1, stale:false}],
-    spec: {...makePackage('success').spec, metadata: {summary: 'Fixture package',
+    spec: {...makePackage('success').spec, tests_disabled: {line: 42, reason: 'comments', x86_64: 'nonempty', excerpt: '# <fixture>\n'}, metadata: {summary: 'Fixture package',
       url: 'https://example.org/upstream', license: 'MIT', description: 'Fixture source description'}}}),
   makePackage('watch-preview', {watch: [
     {id:'widget@preview',version:'2.2rc1',error:null,stale:false},
@@ -167,6 +167,7 @@ function monitored(pkg, detail = true, focus = '') {
   const monitors = Object.fromEntries(catalog.map(m => [m.id, {id: m.id, title: m.title, check: {...check},
     data: data[m.id] || {kind: 'evidence', labels: m.id === 'yanked' ? pkg.maintenance : [],
       findings: pkg.maintenance_findings.filter(f => f.monitor === m.id)}}]));
+  if (pkg.spec.tests_disabled) monitors.source.dimensions = {maintenance: ['TestsDisabled']};
   monitors.version.dimensions = {view: !pkg.track ? ['untracked'] : ['outdated', 'changed'].includes(pkg.relation) ? ['updates'] : []};
   monitors.version.dimensions.maintenance = monitors.version.dimensions.view.map(value =>
     ({untracked: 'Untracked', updates: 'Outdated'})[value]);
@@ -211,7 +212,7 @@ let ready = {status: 200, body: {status: 'degraded', generation: 1}};
 let appearancePalette = {custom: {background: '#123456', foreground: '#ffffff', icon: 'gopher'}};
 const publicPaths = [
   '/api/v2/packages', '/api/v2/packages/security', '/api/v2/packages/security/activity', '/api/v2/packages/security/commits', '/api/v2/tracks/widget',
-  '/api/v2/targets', '/api/v2/status', '/api/v2/export', '/api/v2/packages:batchGet',
+  '/api/v2/targets', '/api/v2/status', '/api/v2/version', '/api/v2/export', '/api/v2/packages:batchGet',
 ];
 const forwardedRequests = [];
 const mock = createServer((req, res) => {
@@ -299,7 +300,7 @@ const mock = createServer((req, res) => {
   const section = url.searchParams.get('section') || 'results';
   const payload = url.pathname === '/api/ui/theme'
     ? {buildsystems: appearancePalette}
-    : selected ? monitored(selected) : {
+    : selected ? {...monitored(selected), presentation: {buildsystems: appearancePalette}} : {
       monitors: catalog, section, presentation: {buildsystems: appearancePalette},
       items: packages.map(pkg => monitored(pkg, true, focus)),
       targets,
@@ -319,6 +320,7 @@ mock.listen(serving ? 8099 : 0, '127.0.0.1'); await once(mock, 'listening');
 const reserve = createServer(); reserve.listen(0, '127.0.0.1'); await once(reserve, 'listening');
 const port = serving ? 8080 : reserve.address().port; await new Promise(resolve => reserve.close(resolve));
 const child = spawn(process.execPath, ['server.mjs'], {env: {...process.env,
+  LOOKOUT_SERVER_TIMING: process.env.LOOKOUT_SERVER_TIMING ?? '1',
   HOST: '127.0.0.1', PORT: String(port), TRACKER_API_URL: `http://127.0.0.1:${mock.address().port}`}, stdio: ['ignore', 'pipe', 'pipe']});
 let logs = ''; child.stdout.on('data', chunk => logs += chunk); child.stderr.on('data', chunk => logs += chunk);
 async function read(path, cookie) {
@@ -512,7 +514,7 @@ try {
   assert.match(listing, /href="https:\/\/build.example.org\/">BuildService<\/a>/);
   assert.match(listing, /href="https:\/\/github.com\/fixture\/repo\/tree\/stable%2F3">stable\/3<\/a>/);
   assert.match(listing, /href="https:\/\/github.com\/fixture\/repo\/commit\/abcdef0123456789abcdef0123456789abcdef01"[^>]*>abcdef<\/a>/);
-  assert.equal((listing.match(/<table\b[^]*?<\/table>/)[0].match(/<col(?:\s[^>]*)?\s*\/?>/g)||[]).length, 6);
+  assert.equal((listing.match(/<table\b[^]*?<\/table>/)[0].match(/<col(?:\s[^>]*)?\s*\/?>/g)||[]).length, 5);
   assert.equal((listing.match(/role="search"/g) || []).length, 1);
   const packageMenu = listing.match(/<div class="choice-rows"[^]*?<div class="results-toolbar"/)[0];
   const filterForms = html => [...html.matchAll(/<form[^>]*class="selection-form"[^]*?<\/form>/g)]
@@ -536,7 +538,7 @@ try {
   }
   const activityRow = listing.match(/<tr data-key="success"[^]*?<\/tr>/)[0];
   for (const [kind, title, count] of [['pr', 'Open pull requests', 2], ['issue', 'Open issues', 1]]) {
-    const counter = activityRow.match(new RegExp(`<a href="/packages/success#github-${kind}"[^]*?</a>`))[0];
+    const counter = activityRow.match(new RegExp(`<a href="/packages/success\\?list=#github-${kind}"[^]*?</a>`))[0];
     assert.ok(counter.includes(`aria-label="success: ${title}: ${count}"`));
     assert.match(counter, /class="document-icon"/);
     assert.ok(counter.endsWith(`</span>${count}</a>`));
@@ -544,6 +546,26 @@ try {
   }
   assert.doesNotMatch(listing.match(/<tr data-key="ahead"[^]*?<\/tr>/)[0], /#github-/);
   const subset = await read(filtered([[['maintenance', 'Outdated'], ['maintenance', 'Advisory']]]));
+  const listingQuery = '?select=maintenance%3DOutdated&select=maintenance%3DAdvisory&per_page=1&page=2';
+  const selectedPage = await read('/' + listingQuery);
+  const link = selectedPage.match(/href="(\/packages\/([^/?#"]+)\?list=[^"#]+)"/);
+  assert.ok(link, 'package link carries the selected listing');
+  const returnLink = (await read(link[1])).match(/class="back" href="([^"]+)"/)[1].replaceAll('&amp;', '&');
+  assert.equal(returnLink, '/' + listingQuery + '#pkg-' + link[2]);
+  assert.ok((await read(returnLink)).includes(`id="pkg-${link[2]}"`));
+  const position = packages.findIndex(pkg => pkg.name === link[2]);
+  assert.notEqual(position, -1);
+  const [removed] = packages.splice(position, 1);
+  try {
+    const latest = rowKeys(await read(returnLink));
+    assert.equal(latest.size, 1);
+    assert.ok(!latest.has(removed.name));
+  } finally {
+    packages.splice(position, 0, removed);
+  }
+  for (const suffix of ['', '?list=%2F%2Fother.example']) {
+    assert.match(await read('/packages/success' + suffix), /class="back" href="\/"/);
+  }
   const outdatedKeys = rowKeys(await read(filtered([[['maintenance', 'Outdated']]])));
   const advisoryKeys = rowKeys(await read(filtered([[['maintenance', 'Advisory']]])));
   assert.deepEqual(rowKeys(subset), outdatedKeys.union(advisoryKeys));
@@ -556,12 +578,12 @@ try {
   const untrackedRow = listing.match(/<tr data-key="untracked"[^]*?<\/tr>/)[0];
   const untrackedCells = [...untrackedRow.matchAll(/<t[hd]\b[^>]*>([^]*?)<\/t[hd]>/g)].map(match => match[1]);
   assert.match(untrackedCells[1], />2\.0</);
-  assert.doesNotMatch(untrackedCells[1], /value-tag/);
-  assert.match(untrackedCells[2], /label%3AUntracked[^>]*>Untracked/);
+  assert.match(untrackedCells[1], />2\.0<[^]*?label%3AUntracked[^>]*>Untracked/);
+  assert.doesNotMatch(untrackedCells[0], />Untracked</);
   const failedRow = listing.match(/<tr data-key="check-error"[^]*?<\/tr>/)[0];
   const failedCells = [...failedRow.matchAll(/<t[hd]\b[^>]*>([^]*?)<\/t[hd]>/g)].map(match => match[1]);
-  assert.doesNotMatch(failedCells[0] + failedCells[1], />CheckFailed</);
-  assert.match(failedCells[2], /href="\/packages\/check-error#check-version"[^>]*>CheckFailed</);
+  assert.doesNotMatch(failedCells[0], />CheckFailed</);
+  assert.match(failedCells[1], /href="\/packages\/check-error\?list=#check-version"[^>]*>CheckFailed</);
 
   const errorPage = await read('/packages/check-error');
   for (const page of [listing, errorPage]) {
@@ -593,7 +615,7 @@ try {
   for (const link of pagerLinks(topPager)) {
     assert.equal(new URL(link.replaceAll('&amp;', '&'), 'http://fixture').searchParams.get('per_page'), '3');
   }
-  assert.match(listing, /class="results-toolbar"[^]*?class="result-count"[^]*?<form[^>]*role="search"/);
+  assert.match(listing, /class="results-toolbar"[^]*?<form[^>]*role="search"[^]*?class="result-count"/);
   assert.match(listing, /rel="icon" type="image\/svg\+xml" href="\/openruyi.svg"/);
   assert.match(listing, /<img src="\/openruyi.svg" width="38" height="28" alt=""/);
   assert.match(await read('/openruyi.svg'), /<svg/);
@@ -630,7 +652,7 @@ try {
   assert.doesNotMatch(focused, /data-key="success"/);
   const coverage = await read(filtered([[['check:yanked', 'ok']]], {monitor: 'yanked', section: 'coverage'}));
   assert.match(coverage, />Version<\/th>/);
-  assert.match(coverage, /Reset filters/);
+  assert.match(coverage, />Clear</);
   const unknownPort = await read('/packages/yanked');
   assert.match(unknownPort, /Release withdrawn/);
   assert.match(unknownPort, />Files<\/dt>/);
@@ -654,6 +676,7 @@ try {
   assert.deepEqual(rowKeys(await read(formURL(errorChoice))), rowKeys(listing));
   const packageRows = name => listing.match(new RegExp(`<tr data-key="${name}"[^]*?</tbody>`))?.[0] ?? '';
   const row = name => listing.match(new RegExp(`<tr data-key="${name}"[^]*?</tr>`))?.[0] ?? '';
+  assert.match(row('success'), /class="column-value"[^]*?>2\.0<[^]*?>→<[^]*?href="\/packages\/success\?list=#version"[^]*?tone-normal[^]*?>2\.1</);
   assert.match(row('success'), /data-appearance="buildsystem%3Acustom"/);
   assert.doesNotMatch(row('success'), /#build/);
   const successfulBuilds = [...row('success').matchAll(/<td class="column-status">[^]*?<\/td>/g)];
@@ -665,13 +688,22 @@ try {
   for (const version of ['1.9', '1.8', '1.7']) assert.ok(row('failed').includes(`>${version}</a>`));
   assert.doesNotMatch(listing, /9\.9-shared/);
   assert.match(row('failed'), /tone-negative/);
-  assert.match(row('failed'), /href="\/packages\/failed#check-version"/);
-  const presentationCSS = await read('/presentation.css');
+  assert.match(row('failed'), /href="\/packages\/failed\?list=#check-version"/);
+  const stylesheet = html => String(html).match(/href="(\/presentation[.]css[^"]*)"/)[1];
+  const palettePage = await wire('/');
+  const originalStylesheet = stylesheet(palettePage.body);
+  assert.match(originalStylesheet, /[?]revision=[a-f0-9]{64}$/);
+  const presentationCSS = await read(originalStylesheet);
   assert.match(presentationCSS, /\[data-appearance="buildsystem%3Acustom"\]\{--appearance-background:#123456;--appearance-foreground:#ffffff\}/);
   assert.doesNotMatch(presentationCSS, /\.value-tag|\.document-nav/, 'one palette authority serves every document role');
   appearancePalette = {custom: {background: '#654321', foreground: '#eeeeee'},
     'unsafe\"}body{color:red}': {background: '#123456;display:none', foreground: '#ffffff'}};
-  const changedPaletteCSS = await read('/presentation.css');
+  const changedPalettePage = await wire('/', {'If-None-Match': palettePage.headers.etag});
+  assert.equal(changedPalettePage.status, 200, 'palette changes invalidate cached HTML');
+  const changedStylesheet = stylesheet(changedPalettePage.body);
+  assert.notEqual(changedStylesheet, originalStylesheet);
+  assert.equal(stylesheet(await read('/packages/success')), changedStylesheet);
+  const changedPaletteCSS = await read(changedStylesheet);
   assert.match(changedPaletteCSS, /--appearance-background:#654321;--appearance-foreground:#ffffff/);
   assert.doesNotMatch(changedPaletteCSS, /unsafe|body|display|#123456/);
   for (const icon of ['rust', 'waf']) {
@@ -689,11 +721,16 @@ try {
   assert.doesNotMatch(listing, / style=/);
   const sourceContext = await read('/packages/success');
   assert.match(sourceContext, /Fixture package/);
+  assert.ok(sourceContext.includes('href="#tests-disabled"'));
+  assert.ok(sourceContext.includes('<code># &lt;fixture&gt;\n</code>'));
+  assert.equal((sourceContext.match(/Fixture source description/g) || []).length, 1);
+  assert.ok(sourceContext.indexOf('aria-label="Page sections"') < sourceContext.indexOf('class="detail-overview"'));
+  assert.match(sourceContext, /Current → Candidate/);
   assert.doesNotMatch(sourceContext, /<h2><\/h2>|href="#source"/);
   assert.match(sourceContext, /class="detail-aside"[^]*?<section[^>]*id="build"/);
   assert.match(sourceContext, /class="detail-lead"[^]*?<section[^>]*id="source"/);
   assert.ok(sourceContext.indexOf('class="document-sections"') > sourceContext.indexOf('class="detail-aside"'));
-  assert.match(sourceContext, /class="document-sections"[^]*?id="source-description"[^]*?Fixture source description/);
+  assert.match(sourceContext, /class="detail-lead"[^]*?id="source"[^]*?Fixture source description/);
   assert.ok(sourceContext.indexOf('class="package-heading"') < sourceContext.indexOf('class="detail-overview"'));
   assert.match(sourceContext, />MIT<\/span>/);
   assert.match(sourceContext, />\/SPECS\/success<\/a>/);
@@ -711,6 +748,14 @@ try {
   assert.match(detail, /Last successful version/);
   assert.match(detail, /2026-09-19 11:00:00 UTC/);
   const security = await read('/packages/security');
+  const signals = security.match(/<nav class="package-signals"[^]*?<\/nav>/)[0];
+  assert.match(signals, /href="#security"[^]*?>Advisory 8</);
+  const detailNavigation = security.match(/<div class="detail-navigation"[^]*?<\/div>/)[0];
+  assert.ok(detailNavigation.includes('aria-label="Page sections"'));
+  assert.ok(detailNavigation.includes(signals));
+  assert.ok(security.indexOf(signals) < security.indexOf('class="detail-workspace"'));
+  assert.ok(security.indexOf(signals) < security.indexOf('id="build"'));
+  assert.doesNotMatch(security.match(/<header class="package-heading"[^]*?<\/header>/)[0], /Advisory/);
   assert.equal((security.match(/Local patches, bundled dependencies and binary artifacts are not evaluated/g) || []).length, 1);
   assert.match(security, /0\.396%/);
   assert.match(security, /Reported fixes/);
@@ -774,7 +819,7 @@ try {
   const requirementChecks = requiresList.match(/<div[^>]*role="group" aria-label="Checks"[^]*?<\/div>/)[0];
   assert.match(requirementChecks, />Checked<\/span>/);
   const requiresFiltered = await read(filtered([[['maintenance', 'DepMismatch']]], {monitor: 'requires', per_page: '1'}));
-  assert.match(requiresFiltered, /Reset filters/);
+  assert.match(requiresFiltered, />Clear</);
   const selectedMismatch = filterForms(requiresFiltered).find(form => form.includes('id="select-Dependencies-DepMismatch"'));
   assert.match(selectedMismatch, /aria-pressed="true"/);
   assert.doesNotMatch(requiresFiltered, /aria-label="Remove DepMismatch"/);
@@ -810,8 +855,8 @@ try {
   assert.match(buildList, /nothing provides &lt;fixture-dependency&gt;/);
   assert.doesNotMatch(buildList, /worker:\/\//);
   const aggregateReason = packageRows('build-reason');
-  assert.match(aggregateReason, /colspan="3" aria-hidden="true"/);
-  assert.match(aggregateReason, /colspan="1"[^]*?headers="row-Packages-\d+ column-Packages-3"[^]*?nothing provides &lt;fixture-dependency&gt;/);
+  assert.match(aggregateReason, /colspan="2" aria-hidden="true"/);
+  assert.match(aggregateReason, /colspan="1"[^]*?headers="row-Packages-\d+ column-Packages-2"[^]*?nothing provides &lt;fixture-dependency&gt;/);
   const aggregateRuntime = packageRows('requires-upgrade');
   assert.match(aggregateRuntime, /RuntimeDeps:[^]*?libwidget/);
   assert.doesNotMatch(aggregateRuntime, /Python|Optional library|platform_python_implementation/);
@@ -888,13 +933,18 @@ try {
   assert.equal(prohibited.headers['content-encoding'],undefined);assert.deepEqual(prohibited.body,identity.body);
   const validated=await wire('/',{'If-None-Match':etag,'Accept-Encoding':'gzip'});
   assert.equal(validated.status,304);assert.equal(validated.body.length,0);assert.equal(validated.headers.etag,etag);
+  const timing = validated.headers['server-timing'];
+  if (process.env.LOOKOUT_SERVER_TIMING === '0') assert.equal(timing, undefined);
+  else assert.match(timing, /^api;dur=\d+\.\d+, key;dur=\d+\.\d+$/);
   assert.equal(validated.headers['cache-control'],'private, no-cache');assert.match(validated.headers.vary,/Cookie/);
   assert.equal((await wire('/',{'If-None-Match':'"not-this", '+etag.slice(2)})).status,304);
   const themed=await wire('/',{'If-None-Match':etag,Cookie:'theme=dark'});assert.equal(themed.status,200);assert.notEqual(themed.headers.etag,etag);
   assert.notEqual(fingerprint(themed), fingerprint(identity));
   assert.equal((await wire('/?q=success',{'If-None-Match':etag})).status,200);
   packages[0].current='2.0.1';
-  const changed=await wire('/',{'If-None-Match':etag});assert.equal(changed.status,200);assert.notEqual(changed.headers.etag,etag);
+  const changed=await wire('/',{'If-None-Match':etag});
+  if (process.env.LOOKOUT_SERVER_TIMING !== '0') assert.match(changed.headers['server-timing'], /, render;dur=\d+\.\d+$/);
+  assert.equal(changed.status,200);assert.notEqual(changed.headers.etag,etag);
   assert.notEqual(fingerprint(changed), fingerprint(identity));
   packages[0].current='2.0';
   const cssPath=identity.body.toString().match(/href="(\/_astro\/[^"]+\.css)"/)[1];

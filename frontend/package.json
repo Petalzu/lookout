@@ -20,23 +20,23 @@
     "prebuild": "node scripts/harden-http-cache.cjs && node scripts/adapt-redocly.cjs"
   },
   "dependencies": {
-    "@astrojs/node": "11.1.9",
-    "astro": "7.4.2",
+    "@astrojs/node": "11.1.14",
+    "astro": "7.4.12",
     "compression": "1.8.2",
     "htmx.org": "2.0.11",
     "http-cache-semantics": "4.3.0"
   },
   "devDependencies": {
     "@astrojs/check": "0.9.12",
-    "@types/node": "26.6.5",
+    "@types/node": "26.6.6",
     "typescript": "^5.9.3",
-    "eslint": "10.13.0",
+    "eslint": "10.14.0",
     "eslint-plugin-astro": "3.2.1",
-    "typescript-eslint": "8.72.1",
-    "knip": "6.43.0",
-    "dependency-cruiser": "18.7.0",
+    "typescript-eslint": "8.72.2",
+    "knip": "6.44.2",
+    "dependency-cruiser": "18.7.2",
     "openapi-typescript": "7.13.0",
-    "jscpd": "5.4.2"
+    "jscpd": "5.4.3"
   },
   "engines": {
     "node": "^26.11.1"

@@ -168,28 +168,55 @@ def command_config(config, names):
         require_unchanged(config)
     elif version_rules.digest(path) != config['nv_digest']:
         raise ValueError('upstream configuration changed before collection')
-    if names is None and not (config.get('version_overrides_path') or config.get('collector', {}).get('exclude_tracks')):
+    tracks = {name: config['native'][name] for name in (config['native'] if names is None else names)}
+    token = (os.environ.get('LOOKOUT_GITHUB_TOKEN')
+             if any(rule.get('source') == 'github' and rule.get('host', 'github.com') == 'github.com'
+                    for rule in tracks.values()) else None)
+    generated = (names is not None or config.get('version_overrides_path')
+                 or config.get('collector', {}).get('exclude_tracks'))
+    if not token and not generated:
         yield config['nvpath']
         return
     # nvchecker 2.22 --entry accepts just ONE name; it has no --include list.
-    # Use its native CLI once with an ephemeral subset, retaining native selection.
     options = dict(config['native_options'] if 'native_options' in config
                    else tomllib.loads(path.read_text()).get('__config__', {}))
+    keyfile = None
     if options.get('keyfile'):
         owner = Path(config.get('native_options_path', path)).parent
-        options['keyfile'] = str(owner / os.path.expandvars(os.path.expanduser(options['keyfile'])))
-    # The tracker owns observation state. A subset must not truncate the native
-    # checker's whole-batch version files or suppress unchanged-version JSON events.
+        keyfile = owner / os.path.expandvars(os.path.expanduser(options['keyfile']))
+        options['keyfile'] = str(keyfile)
+    credentials = None
+    if token:
+        try:
+            if keyfile:
+                with keyfile.open('rb') as source:
+                    keys = tomllib.load(source)
+            else:
+                keys = {}
+            if not isinstance(keys.setdefault('keys', {}), dict):
+                raise ValueError('expected a keys table')
+        except (OSError, ValueError):
+            raise ValueError('nvchecker credential file is unreadable or invalid') from None
+        if not {'github.com', 'github'} & keys['keys'].keys():
+            # nvchecker treats the legacy 'github' key as a fallback for any host.
+            keys['keys']['github.com'] = token
+            credentials = tomlkit.dumps(keys)
+    if not generated and credentials is None:
+        yield config['nvpath']
+        return
+
+    # The tracker owns observation state; generated input must not touch native version files.
     options.pop('oldver', None)
     options.pop('newver', None)
-    tables = {'__config__': options, **{name: config['native'][name] for name in
-                                      (config['native'] if names is None else names)}}
-    body = dump_config(tables)
     with tempfile.TemporaryDirectory(prefix='tracker-nv-selected-') as directory:
+        if credentials is not None:
+            private = Path(directory) / 'keys.toml'
+            with os.fdopen(os.open(private, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as output:
+                output.write(credentials)
+            options['keyfile'] = str(private)
         selected = Path(directory) / 'nvchecker.toml'
-        selected.write_text(body)
+        selected.write_text(dump_config({'__config__': options, **tracks}))
         yield str(selected)
-
 
 
 def stream_command(command, timeout, native, previous, now, on_results=None):

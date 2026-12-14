@@ -311,3 +311,64 @@ def test_pypi_release_keeps_equivalent_identity_and_literal_evidence(version, ob
     result, url = release('upstream-fixture', version, MetadataIO())
     assert result is info
     assert url == f'https://pypi.org/pypi/upstream-fixture/{version.replace("+", "%2B")}/json'
+
+
+def test_exact_source_distribution_evidence_and_dynamic_fields():
+    from types import SimpleNamespace
+
+    import pytest
+
+    from tracker.providers import pypi
+    from tracker.providers.model import UnsupportedRelease
+
+    url = 'https://files.pythonhosted.org/packages/aa/widget-1.0.tar.gz'
+    settings = pypi.inputs({'source_release': {
+        'ecosystem': 'PyPI', 'name': 'widget', 'version': '1.0',
+        'url': 'https://files.pythonhosted.org/packages/source/w/widget/widget-1.0.tar.gz',
+    }}, {'pypi': 'widget'})
+    row = {'url': url, 'filename': 'widget-1.0.tar.gz', 'core-metadata': True, 'yanked': 'withdrawn'}
+    io = SimpleNamespace(json=lambda *args, **kwargs: {'files': [row]},
+                         text=lambda _: 'Metadata-Version: 2.4\nName: widget\nVersion: 1.0\n'
+                                        'Requires-Dist: actual>=2\nLicense-Expression: MIT\n')
+    assert pypi.metadata(settings, '1.0', io).license_expression == 'MIT'
+    assert pypi.withdrawal(settings, '1.0', io).yanked_reason == 'withdrawn'
+    assert pypi.declarations(settings, '1.0', io, {'requires-dist'}) == (
+        {'requires_dist': ['actual>=2']}, url + '.metadata')
+    body = io.text(url)
+    io.text = lambda _: body + 'Dynamic: Requires-Dist\n'
+    with pytest.raises(UnsupportedRelease, match='static'):
+        pypi.declarations(settings, '1.0', io, {'requires-dist'})
+    assert pypi.withdrawal(settings, '1.0', io).yanked is True
+
+
+@pytest.mark.parametrize('provider', ['yanked', 'requires'])
+def test_revalidation_refreshes_monitor_clock_without_changing_release_evidence(
+        config, snapshot, tmp_path, monkeypatch, provider):
+    from tracker.providers import client as transport
+
+    config['native']['binutils'] = {'source': 'pypi', 'pypi': 'upstream-fixture'}
+    monkeypatch.setattr(state, 'compare', lambda *args: 'current')
+    now = [1000.0]
+    monkeypatch.setattr(transport.time, 'time', lambda: now[0])
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        if request.headers.get('If-None-Match'):
+            return httpx.Response(304)
+        version = request.url.path.split('/')[-2]
+        return httpx.Response(200, headers={'ETag': '"release"'}, json={'info': {
+            'name': 'upstream-fixture', 'version': version, 'yanked': True, 'requires_python': '>=3.8'}})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        proposed = monitor.plan(config, snapshot, 'binutils', provider)
+        def run(previous=None):
+            return monitor.execute(provider, proposed, IO(tmp_path, client=client, ttl=10), previous)
+        first = run()
+        now[0] += 11
+        second = run(first)
+        assert len(calls) == 2 and first['status'] == second['status'] == 'ok'
+        assert first['findings'] == second['findings'] and first['evidence_revision'] == second['evidence_revision']
+        assert first['checked_at'] < second['checked_at']
+        now[0] += 2
+        assert run(second)['checked_at'] == second['checked_at'] and len(calls) == 2

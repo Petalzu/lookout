@@ -10,7 +10,6 @@ from tracker import api, state
 from tracker.monitors import model as monitor_model
 from tracker.readmodel import monitors as monitor_views, snapshot as view
 from tracker.readmodel.packages import PackageList
-from tracker.readmodel.cache import failure_groups
 
 
 def test_new_monitors_share_coverage_counts_with_their_filters():
@@ -34,7 +33,7 @@ def test_new_monitors_share_coverage_counts_with_their_filters():
 def test_indexed_coverage_and_status_preserve_the_published_response(snapshot, tmp_path, monkeypatch):
     db = tmp_path / 'status.db'
     snapshot['tracks']['binutils'].update(error='fixture timeout', source={'source': 'git', 'git': 'https://forge.example/repo'})
-    state.commit(db, snapshot)
+    state.commit(db, snapshot, previous=state.read_cached(db))
     app = api.create_app(db)
     cache = app.state.projection
     cache.refresh()
@@ -47,8 +46,9 @@ def test_indexed_coverage_and_status_preserve_the_published_response(snapshot, t
         **collection, 'packages': len(index.rows),
         'source_versions': sum(bool(row['monitors']['source']['data']['version']) for row in index.rows),
         'tracked_packages': sum(bool(row['monitors']['version']['data']['track']) for row in index.rows),
-        'components': snap['components'], 'monitor_coverage': expected_coverage,
-        'failure_groups': failure_groups(index.rows),
+        'components': snap['components'], 'monitor_coverage': expected_coverage, 'monitor_refresh': None,
+        'failure_groups': index.failure_groups(),
+        'upstream_freshness': view.upstream_freshness(snap),
         'upstream_failures': [{'provider': 'forge.example', 'error': 'fixture timeout', 'count': 1, 'packages': ['binutils']}],
     }
     original = deepcopy(index.rows)
@@ -66,7 +66,7 @@ def test_indexed_coverage_and_status_preserve_the_published_response(snapshot, t
 
 def test_status_and_facets_switch_to_the_same_new_generation(snapshot, tmp_path):
     db = tmp_path / 'status.db'
-    state.commit(db, snapshot)
+    state.commit(db, snapshot, previous=state.read_cached(db))
     app = api.create_app(db)
     cache = app.state.projection
     cache.refresh()
@@ -76,7 +76,7 @@ def test_status_and_facets_switch_to_the_same_new_generation(snapshot, tmp_path)
     changed = deepcopy(snapshot)
     changed['tracks']['binutils']['error'] = 'fixture timeout'
     changed['generation'] += 1
-    state.commit(db, changed)
+    state.commit(db, changed, previous=state.read_cached(db))
     # Committing storage alone cannot publish a half-updated read model.
     assert client.get('/api/v2/status').json() == old
     cache.refresh()
@@ -93,7 +93,7 @@ def test_initial_component_snapshot_serves_empty_data_without_claiming_ready(tmp
     db = tmp_path / 'initial.db'
     snapshot = state.empty()
     snapshot['generation'] = 1
-    state.commit(db, snapshot)
+    state.commit(db, snapshot, previous=state.read_cached(db))
     app = api.create_app(db)
     app.state.projection.refresh()
     client = TestClient(app)
@@ -105,6 +105,36 @@ def test_initial_component_snapshot_serves_empty_data_without_claiming_ready(tmp
 
 
 def test_shared_errors_count_packages_once():
-    rows = [{'monitors': {'github': {'check': {'error': 'cooldown', 'failures': ['cooldown']}}}}
-            for _ in range(3)]
-    assert failure_groups(rows) == [{'monitor': 'github', 'error': 'cooldown', 'packages': 3}]
+    adapter = monitor_views.Monitor('github', 'Activity', 'activity',
+        lambda _: {'check': {'status': 'error', 'error': 'cooldown', 'failures': ['cooldown']}, 'dimensions': {}})
+    rows = [{'name': f'pkg-{n}', 'monitors': {'github': adapter.read(None)}} for n in range(3)]
+    index = PackageList(rows, [])
+    assert index.failure_groups() == [{'monitor': 'github', 'error': 'cooldown', 'packages': 3}]
+    from tracker.presentation.status import data_status
+    from tests.helpers.query import filter_in
+
+    status = data_status({'packages': 3}, index.monitor_coverage(), [adapter.describe()], index.failure_groups())
+    assert status.table is not None
+    link = status.table.rows[0].cells[1].lines[-1][0]
+    assert link.text == '3 · cooldown' and link.href and 'section=coverage' in link.href
+    assert index.select(filters=filter_in(link.href))['total'] == 3
+    assert index.select(filters=conjunction({'failure:github': ['different']}))['total'] == 0
+
+def test_status_distinguishes_recent_upstream_success_from_complete_coverage(snapshot, tmp_path):
+    from tracker import state
+    from tracker.api import create_app
+    from tests.conftest import ProjectedClient
+
+    snapshot['native_ids'] = ['widget@3', 'widget@4', 'not-yet-observed']
+    snapshot['tracks']['widget@3']['fetched_at'] = '2026-01-01T09:00:00+00:00'
+    snapshot['tracks']['widget@4']['fetched_at'] = '2026-01-01T12:00:00+00:00'
+    snapshot['tracks']['removed'] = {'fetched_at': '2026-01-01T13:00:00+00:00'}
+    snapshot['components']['nvchecker'] = {'attempted_at': '2026-01-01T14:00:00+00:00'}
+    db = tmp_path / 'snapshot.sqlite3'
+    state.commit(db, snapshot)
+    result = ProjectedClient(create_app(db)).get('/api/v2/status').json()
+    assert result['upstream_updated_at'] is None
+    assert result['upstream_freshness'] == {
+        'last_success_at': '2026-01-01T12:00:00+00:00',
+        'tracks_with_success': 2, 'tracks_without_success': 1,
+    }

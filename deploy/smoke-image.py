@@ -155,6 +155,19 @@ assert state.read('/data/state/tracker.sqlite3')['sources']['smoke-fixture']['ve
             raise RuntimeError('image default USER must be 10001:10001')
         cold = self.start('cold', self.fixture('cold'))
         self.wait_live(cold)
+        labels = info['Config']['Labels']
+        expected = {key: labels.get('org.opencontainers.image.' + key) for key in ('version', 'revision')}
+        self.python(cold, f'''import json, urllib.request
+def get(path):
+    with urllib.request.urlopen('http://127.0.0.1:8080' + path, timeout=3) as response:
+        return json.load(response)
+identity = get('/api/v2/version')
+assert identity['version'] == get('/openapi.json')['info']['version']
+expected = {expected!r}
+if expected['version'] not in (None, 'development'):
+    assert identity['version'] == expected['version']
+assert identity['source_revision'] == (expected['revision'] or None)
+''')
         self.stop(cold)
         print('PASS cold: livez, real native preflight, SIGTERM exit 0', flush=True)
         volumes = self.fixture('seeded')

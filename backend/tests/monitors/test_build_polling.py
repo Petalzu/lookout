@@ -13,7 +13,7 @@ from tracker.monitors.build import obs
 
 def test_fast_poll_is_visible_while_metadata_is_blocked(config, snapshot, tmp_path, monkeypatch):
     db = tmp_path / 'state.db'
-    state.commit(db, snapshot)
+    state.commit(db, snapshot, previous=state.read_cached(db))
     waiting, release = threading.Event(), threading.Event()
     requests = []
 
@@ -52,7 +52,7 @@ def test_fast_poll_is_visible_while_metadata_is_blocked(config, snapshot, tmp_pa
 
 def test_fast_poll_preserves_concurrent_success_history(config, snapshot, tmp_path, monkeypatch):
     db = tmp_path / 'state.db'
-    state.commit(db, snapshot)
+    state.commit(db, snapshot, previous=state.read_cached(db))
     success = {'version': '3.9.0', 'time': state.utcnow(), 'srcmd5': 'h-binutils'}
     class Client(FakeOBS):
         def __init__(self, config, **kwargs):
@@ -61,7 +61,7 @@ def test_fast_poll_preserves_concurrent_success_history(config, snapshot, tmp_pa
             with state.writer_lock(db):
                 latest = state.read(db)
                 latest['builds']['binutils']['rva23']['last_success'] = success
-                state.commit(db, latest)
+                state.commit(db, latest, previous=state.read_cached(db))
             return super().get(path)
         def close(self):
             pass
@@ -126,7 +126,7 @@ def test_repointed_target_cannot_retain_old_build_status(snapshot):
 
 def test_removed_inventory_is_not_reintroduced_by_fast_poll(config, snapshot, tmp_path, monkeypatch):
     db = tmp_path / 'state.db'
-    state.commit(db, snapshot)
+    state.commit(db, snapshot, previous=state.read_cached(db))
     class Client(FakeOBS):
         def __init__(self, config, **kwargs):
             super().__init__(config)
@@ -134,7 +134,7 @@ def test_removed_inventory_is_not_reintroduced_by_fast_poll(config, snapshot, tm
             latest = state.read(db)
             latest['inventory'].pop('binutils')
             latest['builds'].pop('binutils')
-            state.commit(db, latest)
+            state.commit(db, latest, previous=state.read_cached(db))
             return super().get(path)
         def close(self):
             pass
@@ -145,14 +145,14 @@ def test_removed_inventory_is_not_reintroduced_by_fast_poll(config, snapshot, tm
 
 def test_inflight_status_for_repointed_target_is_discarded(config, snapshot, tmp_path, monkeypatch):
     db = tmp_path / 'state.db'
-    state.commit(db, snapshot)
+    state.commit(db, snapshot, previous=state.read_cached(db))
     class Client(FakeOBS):
         def __init__(self, config, **kwargs):
             super().__init__(config)
         def get(self, path):
             latest = state.read(db)
             latest['targets'][0]['repository'] = 'another-repository'
-            state.commit(db, latest)
+            state.commit(db, latest, previous=state.read_cached(db))
             return super().get(path)
         def close(self):
             pass
@@ -178,3 +178,46 @@ def test_unrelated_provider_failure_does_not_back_off_obs(config, snapshot, tmp_
     monkeypatch.setattr(sys, 'argv', ['collector', '--config', 'unused', '--db', str(tmp_path/'db'), '--only', 'builds'])
     assert collector.main() == 0
     assert json.loads(capsys.readouterr().out)['errors'] == []
+
+
+@pytest.mark.parametrize('names,expected', [(('binutils',), obs.PARTIAL_COVERAGE_EXIT), ((), 2)])
+def test_build_exit_distinguishes_partial_from_no_usable_status(config, snapshot, monkeypatch, names, expected):
+    import sys
+    update = collector.refresh_builds(config, snapshot, FakeOBS(config, names=names))
+    snapshot['components'].update(update['components'])
+    monkeypatch.setattr(collector.cfg, 'load', lambda _: config)
+    monkeypatch.setattr(collector, 'collect_builds', lambda *_: snapshot)
+    monkeypatch.setattr(sys, 'argv', ['collector', '--config', 'cfg', '--db', 'db', '--only', 'builds'])
+    assert collector.main() == expected
+    assert snapshot['components']['builds']['error']
+
+
+@pytest.mark.parametrize('add', [True, False])
+def test_coverage_uses_inventory_at_publication(config, snapshot, tmp_path, monkeypatch, add):
+    db = tmp_path / 'state.db'
+    state.commit(db, snapshot)
+    names = tuple(snapshot['inventory']) if add else tuple(n for n in snapshot['inventory'] if n != 'unknown')
+    class Client(FakeOBS):
+        def __init__(self, config, **kwargs):
+            super().__init__(config, names=names)
+        def get(self, path):
+            with state.writer_lock(db):
+                previous = state.read_cached(db)
+                inventory = dict(previous[0]['inventory'])
+                if add:
+                    inventory['new'] = 'new'
+                else:
+                    del inventory['unknown']
+                state.commit(db, state.merge(previous[0], 'obs', {'inventory': inventory}), previous=previous)
+            return super().get(path)
+        def close(self):
+            pass
+    monkeypatch.setattr(obs, 'Client', Client)
+    result = collector.collect_builds(config, db)
+    component = result['components']['builds']
+    assert bool(component['error']) == add
+    assert bool(component.get('partial_coverage')) == add
+    assert result['builds']['binutils']['rva23']['raw_status'] == 'succeeded'
+    if add:
+        assert component['fetched_at'] == snapshot['components']['builds']['fetched_at']
+        assert 'new' not in result['builds']

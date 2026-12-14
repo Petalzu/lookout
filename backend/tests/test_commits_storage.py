@@ -137,8 +137,11 @@ def test_incremental_commit_reuses_untouched_rows_and_preserves_empty_sections(
         return encode(value)
 
     monkeypatch.setattr(storage, 'encode', record)
-    result = state.commit(db, changed, previous=previous)
-    assert result['changed_records'] == 1 and len(encoded) == 2
+    fields = {name: changed[name] for name in COLLECTIONS}
+    components = {key: value for key, value in changed['components'].items() if key.startswith('commits:')}
+    result = state.commit_evidence(db, fields, components, previous=previous)
+    assert result == changed
+    assert len(encoded) == 2 and encoded[0] == changed[section][subject][slot]
     assert [key for key, value in rows(db).items() if before_rows[key] != value] == [(section, subject, slot)]
     decoded, loads = [], storage.json.loads
 
@@ -189,6 +192,25 @@ def test_commits_write_preserves_build_heartbeat_and_clock_rewind(tmp_path, comm
     assert rewound[0]['builds'] == commits_snapshot['builds']
     assert rewound[0]['commits_records'][REPOSITORY][OID] is following[0]['commits_records'][REPOSITORY][OID]
     assert following[0]['builds']['binutils']['rva23']['fetched_at'] == STAMP
+
+
+def test_evidence_publication_checks_ownership_and_stale_writes(tmp_path, commits_snapshot):
+    db = tmp_path / 'db'
+    fields = {key: commits_snapshot[key] for key in COLLECTIONS}
+    components = {'commits:example': {'error': None}}
+    initial = state.read_cached(db)
+    saved = state.commit_evidence(db, fields, components, previous=initial)
+    previous = state.read_cached(db)
+    assert saved == previous[0]
+    with pytest.raises(ValueError, match='field ownership'):
+        state.commit_evidence(db, {**fields, 'tracks': {}}, components, previous=previous)
+    with pytest.raises(ValueError, match='component ownership'):
+        state.commit_evidence(db, fields, {'builds': {}}, previous=previous)
+    updated = state.commit_evidence(db, fields, {}, previous=previous)
+    assert 'commits:example' not in updated['components']
+    with pytest.raises(ValueError, match='changed since read'):
+        state.commit_evidence(db, fields, {'commits:new': {}}, previous=previous)
+    assert state.read(db) == updated
 
 
 def test_commits_phase_owns_only_its_four_fields_and_component_prefix(commits_snapshot):

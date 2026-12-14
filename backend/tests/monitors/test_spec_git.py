@@ -159,6 +159,16 @@ def test_newest_first_and_limit_per_package():
     assert [e['commit'] for e in out['bash']] == ['c3', 'c2']   # log order preserved, capped at 2
 
 
+def test_merge_parent_diffs_count_once_per_package_before_limit():
+    stream = (commit('merge', 'merge', ['SPECS/shared/a.spec', 'SPECS/first/a.spec'])
+              + commit('merge', 'merge', ['SPECS/shared/a.spec', 'SPECS/second/a.spec'])
+              + commit('base', 'base', ['SPECS/shared/a.spec']))
+    out = sg._bucket_log(stream, 2)
+    assert [entry['commit'] for entry in out['shared']] == ['merge', 'base']
+    assert [entry['commit'] for entry in out['first']] == ['merge']
+    assert [entry['commit'] for entry in out['second']] == ['merge']
+
+
 def test_rename_status_takes_new_path():
     # git emits "R100\told\tnew" for renames; the new path names the package.
     header = FS.join(['c1', '2026-01-01T00:00:00+00:00', 'A', 'rename', ''])
@@ -217,3 +227,36 @@ def test_complete_macros_keep_deterministic_provenance(monkeypatch):
     assert sg.read_macros('/repo', 'package') == [
         ({'path': 'SPECS/package/' + name, 'sha256': hashlib.sha256(data).hexdigest()}, data)
         for name, data in sorted(blobs.items())]
+
+
+@pytest.mark.parametrize('size', [sg._SIZE_LIMIT + 1, -1])
+def test_oversized_blob_is_rejected_before_content_allocation(monkeypatch, size):
+    calls = []
+    def run(args, **kwargs):
+        calls.append(args)
+        assert args[-2] == '-s'
+        return subprocess.CompletedProcess(args, 0, str(size).encode(), b'')
+    monkeypatch.setattr(sg.subprocess, 'run', run)
+    assert sg._git_bytes(['-C', '/repo', 'cat-file', '-p', 'fixed:SPECS/pkg/pkg.spec']) is None
+    assert len(calls) == 1
+
+
+def test_batch_matches_single_reads_at_pinned_commit(tmp_path):
+    def git(*args):
+        return subprocess.check_output(['git', '-C', tmp_path, *args]).decode().strip()
+
+    git('init', '-q')
+    for name, file, data in [('alpha', 'alpha', b'a\n\x00b'), ('empty', 'empty', b''),
+                             ('alias', 'other', b'fallback'), ('dup', 'dup', b'a\n\x00b'),
+                             ('large', 'large', b'x' * (sg._SIZE_LIMIT + 1))]:
+        directory = tmp_path / 'SPECS' / name
+        directory.mkdir(parents=True)
+        (directory / f'{file}.spec').write_bytes(data)
+    git('add', '.')
+    git('-c', 'user.name=test', '-c', 'user.email=test@example.org', 'commit', '-qm', 'fixture')
+    revision = git('rev-parse', 'HEAD')
+    catalogue, error = sg.spec_catalogue(tmp_path, revision)
+    assert not error
+    expected = {n: sg.read_spec(tmp_path, n, revision=revision) for n in catalogue}
+    assert expected['large'] is None and expected['empty'] == b''
+    assert dict(sg.spec_contents(tmp_path, sorted(catalogue), catalogue, 'git', revision)) == expected

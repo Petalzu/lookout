@@ -4,6 +4,7 @@ import Values from '../../components/document/Values.astro';
 import Section from '../../components/document/Section.astro';
 import {api} from '../../lib/api';
 import type {DetailDocument} from '../../lib/document';
+import {returnToListing} from '../../lib/listing-return';
 const name = Astro.params.name || '';
 const {data, status} = Astro.locals.detail ?? await api<DetailDocument>('/api/ui/packages/' + encodeURIComponent(name));
 if (!data) Astro.response.status = status === 404 ? 404 : 503;
@@ -11,20 +12,25 @@ const topSections = data?.sections.filter(section => section.placement !== 'flow
 const flowSections = data?.sections.filter(section => section.placement === 'flow') || [];
 ---
 <Base title={name} result={data || undefined} dataStatus={data?.data_status}>
-  <div class="package-detail"><a class="back" href="/">← Packages</a>
+  <div class="package-detail"><a class="back" href={returnToListing(Astro.url, name)} hx-boost="false">← Packages</a>
   {data ? <>
     {data.notices.map(notice => <p class="notice">{notice}</p>)}
     <header class="package-heading"><h1>{data.title}</h1><div class="identity"><Values values={data.identity}/></div></header>
     {data.subtitle && <p class="package-subtitle">{data.subtitle}</p>}
     <nav class="package-links" aria-label="Package sources"><Values values={data.links}/></nav>
+    <div class="detail-navigation">
+      <nav class="section-nav" aria-label="Page sections">{data.sections.filter(section => section.title).map(section => <a href={`#${section.id}`}>{section.title}</a>)}</nav>
+      {data.signals.length > 0 && <nav class="package-signals" aria-label="Package findings"><Values values={data.signals}/></nav>}
+    </div>
     <div class="detail-workspace">
       <div class="detail-overview">
         <div class="detail-lead">
           {topSections.filter(section => section.placement === 'lead').map(section => <Section section={section}/>)}
         </div>
-        <div class="detail-aside">{topSections.filter(section => section.placement === 'aside').map(section => <Section section={section}/>)}</div>
+        <div class="detail-aside">
+          {topSections.filter(section => section.placement === 'aside').map(section => <Section section={section}/>)}
+        </div>
       </div>
-      <nav class="section-nav" aria-label="Page sections">{data.sections.filter(section => section.title).map(section => <a href={`#${section.id}`}>{section.title}</a>)}</nav>
       <div class="document-sections">{flowSections.map(section => <Section section={section}/>)}</div>
 
     </div>

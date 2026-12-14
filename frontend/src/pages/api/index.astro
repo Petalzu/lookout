@@ -14,20 +14,27 @@ const batch = '/api/v2/packages:batchGet?names=bash&names=openssl&include=versio
       <tbody>
         <tr><td><a href="/api/v2/packages"><code>/packages</code></a></td>
           <td>Summaries + filter counts. <code>per_page</code>: default 100, max 200.
-            <code>detail=full</code> adds evidence and requires <code>per_page≤20</code>.</td></tr>
+            <code>detail=full</code> adds evidence and requires <code>per_page≤20</code>.
+            For consistent traversal, send the first response’s <code>pagination_version</code> on subsequent pages.
+            On <code>409</code>, restart at page 1.
+            Repeat <code>select</code> or <code>include</code> for multiple values; repeated scalar parameters return <code>422</code>.</td></tr>
         <tr><td><a href="/api/v2/packages/bash"><code>/packages/{'{name}'}</code></a></td>
           <td>Full package observations.</td></tr>
         <tr><td><code>/packages:batchGet</code></td>
           <td>Full observations for 1–20 unique packages. Repeat <code>names</code> to specify request order.
             Any missing name fails the batch.</td></tr>
+        <tr><td><code>/packages/{'{name}'}/activity</code></td>
+          <td><code>kind=pr|issue</code>. History, newest updated first.
+            <code>per_page</code>: default 20, max 50. Continue with <code>next_cursor</code>.</td></tr>
         <tr><td><code>/packages/{'{name}'}/commits</code></td>
           <td>Published historical commit evidence. Optional <code>status</code> and <code>rule</code> filters,
             <code>per_page≤50</code> and a batch-bound <code>cursor</code>. A replaced batch/filter returns 422;
             restart at the first page. Missing or partial evidence does not establish functional absence.</td></tr>
         <tr><td><a href="/api/v2/tracks/meson"><code>/tracks/{'{id}'}</code></a></td><td>Saved version-track observation.</td></tr>
         <tr><td><a href="/api/v2/targets"><code>/targets</code></a></td><td>OBS target identities.</td></tr>
-        <tr><td><a href="/api/v2/status"><code>/status</code></a></td><td>Collection freshness, per-monitor coverage and grouped failures.</td></tr>
-        <tr><td><a href="/api/v2/export"><code>/export</code></a></td><td>Complete, unpaginated snapshot, schema 2.</td></tr>
+        <tr><td><a href="/api/v2/version"><code>/version</code></a></td><td>Running application version and source commit.</td></tr>
+        <tr><td><a href="/api/v2/status"><code>/status</code></a></td><td>Collection freshness, per-monitor coverage and grouped failures. Upstream freshness separates the latest success from the full-coverage timestamp.</td></tr>
+        <tr><td><a href="/api/v2/export"><code>/export</code></a></td><td>Streamed, unpaginated snapshot, schema 2. Reject incomplete JSON. Not a database backup.</td></tr>
       </tbody>
     </table>
 
@@ -41,8 +48,10 @@ const batch = '/api/v2/packages:batchGet?names=bash&names=openssl&include=versio
       <li>Omit a facet to leave it unrestricted. Empty values are invalid.</li>
       <li><code>maintenance</code> selects findings such as <code>Advisory</code> or <code>DepMismatch</code>.
         Collection status uses separate <code>check:MONITOR</code> facets.</li>
-      <li>Counts apply the search text and all other facets. Results count each package once.</li>
+      <li>Facet counts apply the search text and all other facets. Results count each package once.</li>
     </ul>
+    <p><code>total</code> and <code>counts.all</code> both count selected results.
+      Other <code>counts</code> entries exclude the view selection.</p>
     <p><a href={filteredURL}>Build alternatives intersected with advisory matches</a>:</p>
     <pre><code>{filteredURL}</code></pre>
     <p>Use <code>select=check:security=error</code> for a collection-check predicate. The response includes the normalized query and
@@ -53,6 +62,8 @@ const batch = '/api/v2/packages:batchGet?names=bash&names=openssl&include=versio
     <p>Fetch known packages:</p>
     <pre><code><a href={batch}>{batch}</a></code></pre>
 
+    <p>Activity cursors are opaque and identify a history revision.
+      On <code>409</code>, restart without the cursor. Invalid cursors return <code>422</code>.</p>
     <p><code>404</code> missing resource · <code>422</code> invalid package query · <code>503</code> no snapshot.<br />
       Preserve <code>check</code> and <code>stale</code>. Null means unknown.
       One snapshot per response, not across pages.</p>

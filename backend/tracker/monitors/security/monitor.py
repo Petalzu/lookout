@@ -2,22 +2,24 @@
 
 import json
 import re
-from datetime import date
+from collections import defaultdict
+from datetime import UTC, date, datetime
 from ipaddress import ip_address
 from urllib.parse import quote, urlsplit
 
 from tracker.monitors.issues import Issue
-from tracker.monitors.model import evidence, finding
+from tracker.monitors.model import CheckError, evidence, finding
 from tracker.monitors.model import version_query as query_subject
 from tracker.monitors.schedule import Schedule
 from tracker.monitors.security import nvd
 from tracker.monitors.source.release import commit_hash, tag_matches_version
+from tracker.providers.client import failure_code
 
-__all__ = ['TITLE', 'VERSION', 'HOSTS', 'inputs', 'check', 'refresh', 'query_subject']
+__all__ = ['TITLE', 'VERSION', 'HOSTS', 'inputs', 'check', 'refresh', 'query_subject', 'prepare', 'check_prepared']
 
 
 TITLE = Issue.ADVISORY
-VERSION = 7
+VERSION = 9
 HOSTS = {"api.osv.dev", "services.nvd.nist.gov", "www.cisa.gov", "api.first.org"}
 CVE = re.compile(r"CVE-\d{4}-\d{4,}")
 
@@ -89,25 +91,276 @@ def query(subject, settings):
     return {'package': {key: settings[key] for key in ('ecosystem', 'name')}, 'version': version}
 
 
+def osv_page(response):
+    if not isinstance(response, dict) or response.keys() - {'vulns', 'next_page_token'}:
+        raise CheckError('osv_invalid_query_result')
+    rows, token = response.get('vulns', []), response.get('next_page_token')
+    if not isinstance(rows, list) or token is not None and not isinstance(token, str):
+        raise CheckError('osv_invalid_pagination')
+    return rows, token
+
+
 def osv(subject, settings, io):
     request = query(subject, settings)
     if request is None:
         return None
+    return osv_query(request, io)
+
+
+def osv_query(request, io):
     entries, token, seen = [], None, set()
     for _ in range(20):
         response = io.json('POST', 'https://api.osv.dev/v1/query', {**request, **({'page_token': token} if token else {})})
-        for item in response.get('vulns', []):
+        rows, token = osv_page(response)
+        for item in rows:
+            identity = item.get('id') if isinstance(item, dict) else None
+            if not isinstance(identity, str) or not identity:
+                raise CheckError('osv_invalid_advisory_identity')
             if 'affected' not in item:
-                item = io.json('GET', 'https://api.osv.dev/v1/vulns/' + quote(item['id'], safe=''))
+                item = io.json('GET', OSV_URL + 'vulns/' + quote(identity, safe=''))
+                if not isinstance(item, dict) or item.get('id') != identity:
+                    raise CheckError('osv_detail_identity_mismatch')
             if not item.get('withdrawn'):
                 entries.append(item)
-        token = response.get('next_page_token')
         if not token:
             return entries
         if token in seen:
             break
         seen.add(token)
-    raise ValueError('OSV pagination exceeds budget')
+    raise CheckError('osv_pagination_budget')
+
+
+
+OSV_BATCH_SIZE = 100
+OSV_REVISION_REQUERIES = 8
+OSV_URL = 'https://api.osv.dev/v1/'
+
+
+def advisory_revision(value):
+    """Exact RFC 3339 instant without truncating fractions to microseconds."""
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r'([0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2})'
+                         r'(?:\.([0-9]+))?([Zz]|[+-][0-9]{2}:[0-9]{2})', value)
+    if not match:
+        return None
+    whole, fraction, offset = match.groups()
+    try:
+        return datetime.fromisoformat(whole + offset.upper()).astimezone(UTC), (fraction or '')
+    except (ValueError, OverflowError):
+        return None
+
+
+def same_advisory_revision(reported, expected):
+    if reported == expected:
+        return True
+    expected_instant = advisory_revision(expected)
+    detail_instant = advisory_revision(reported)
+    if expected_instant is None or detail_instant is None:
+        return False
+    return (detail_instant[0] == expected_instant[0]
+            and detail_instant[1].rstrip('0') == expected_instant[1].rstrip('0'))
+
+
+def matches_batch_revision(detail, summary):
+    if same_advisory_revision(detail, summary):
+        return True
+    lower = advisory_revision(summary)
+    exact = advisory_revision(detail)
+    if lower is None or exact is None:
+        return False
+    # OSV querybatch may emit a microsecond projection of the full detail timestamp.
+    # This rule is directional: an older detail or a different microsecond needs a requery.
+    return (lower[0] == exact[0] and len(lower[1]) == 6 and 6 < len(exact[1]) <= 9
+            and exact[1].startswith(lower[1]))
+
+
+class IncompleteOSV(CheckError):
+    def __init__(self, entries, pending, error=None):
+        self.entries = entries
+        self.pending = pending
+        self.reasons = set(pending.values())
+        if error is not None:
+            self.reasons.add(error.code if isinstance(error, CheckError) else failure_code(error))
+        super().__init__(min(self.reasons))
+
+
+def osv_batch(requests, io, detail):
+    """Keep pagination and errors attached to the original query index."""
+    entries, seen = [[] for _ in requests], [set() for _ in requests]
+    errors = {}
+    unresolved = [{} for _ in requests]
+    pending = dict(enumerate(requests))
+    for _ in range(20):
+        try:
+            response = io.json('POST', OSV_URL + 'querybatch', {'queries': list(pending.values())})
+            results = response.get('results') if isinstance(response, dict) else None
+            if not isinstance(results, list) or len(results) != len(pending):
+                raise CheckError('osv_batch_shape')
+        except Exception as error:
+            for index in pending:
+                errors[index] = error
+            break
+        next_page = {}
+        for index, result in zip(pending, results, strict=True):
+            try:
+                rows, token = osv_page(result)
+                for row in rows:
+                    identity = row.get('id') if isinstance(row, dict) else None
+                    modified = row.get('modified') if isinstance(row, dict) else None
+                    if not isinstance(identity, str) or not identity or not isinstance(modified, str) or not modified:
+                        raise CheckError('osv_invalid_advisory_identity')
+                    try:
+                        item = detail(identity, modified)
+                    except Exception as error:
+                        # Keep only the identifier actually returned for this query.
+                        if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,199}', identity) is None:
+                            raise CheckError('osv_invalid_advisory_identity') from error
+                        reason = error.code if isinstance(error, CheckError) else failure_code(error)
+                        unresolved[index][identity] = reason
+                        continue
+                    unresolved[index].pop(identity, None)
+                    if not item.get('withdrawn'):
+                        entries[index].append(item)
+                if token:
+                    if token in seen[index]:
+                        raise CheckError('osv_repeated_page_token')
+                    seen[index].add(token)
+                    next_page[index] = {**requests[index], 'page_token': token}
+            except Exception as error:
+                errors[index] = error
+        pending = next_page
+        if not pending:
+            break
+    else:
+        for index in pending:
+            errors[index] = CheckError('osv_batch_pagination_budget')
+    return [IncompleteOSV(rows, unresolved[index], errors.get(index))
+            if unresolved[index] or (rows and index in errors) else errors.get(index, rows)
+            for index, rows in enumerate(entries)]
+
+
+def prepare(jobs, owner):
+    """Batch only due OSV queries that share the same cache-age policy."""
+    by_age = defaultdict(lambda: defaultdict(list))
+    jobs_by_age = defaultdict(list)
+    for name, proposed, previous, policy in jobs:
+        settings, subject = proposed['inputs'], proposed['subject']
+        age = min(policy.interval_seconds, policy.retry_seconds) if previous.get('status') in (
+            'error', 'partial') else policy.interval_seconds
+        if 'vendor' in settings:
+            continue  # NVD runs in the ordinary worker pool, not OSV batch preparation.
+        jobs_by_age[age].append((name, subject, settings))
+        try:
+            request = query(subject, settings)
+        except (ValueError, KeyError, TypeError):
+            continue  # execute() records invalid individual inputs.
+        if request is not None:
+            by_age[age][json.dumps(request, sort_keys=True)].append(name)
+    prepared = {}
+    requeries = OSV_REVISION_REQUERIES
+    for age, identities in by_age.items():
+        keys = list(identities)
+        # A single identity costs one query without detail fan-out.
+        if len(keys) < 2:
+            continue
+        details = {}
+        for start in range(0, len(keys), OSV_BATCH_SIZE):
+            chunk = keys[start:start + OSV_BATCH_SIZE]
+            scoped = owner.for_hosts(HOSTS, max_age=age)
+
+            def detail(identity, modified):
+                key = (identity, modified)
+                if key not in details:
+                    item = scoped.json('GET', OSV_URL + 'vulns/' + quote(identity, safe=''),
+                                       cache_version=modified)
+                    if not isinstance(item, dict) or item.get('id') != identity:
+                        raise CheckError('osv_detail_identity_mismatch')
+                    if not matches_batch_revision(item.get('modified'), modified):
+                        raise CheckError('osv_detail_revision_mismatch')
+                    details[key] = item, tuple(scoped.observed[-1:])
+                item, times = details[key]
+                scoped.observed.extend(times)
+                return item
+
+            results = osv_batch([json.loads(key) for key in chunk], scoped, detail)
+            for key, result in zip(chunk, results, strict=True):
+                observed = tuple(scoped.observed)
+                if (requeries and isinstance(result, IncompleteOSV)
+                        and 'osv_detail_revision_mismatch' in result.reasons):
+                    requeries -= 1
+                    # Re-query the affected identity, not the other batch members.
+                    # A full single-query result does not need a second revision join.
+                    single = owner.for_hosts(HOSTS, max_age=0)
+                    try:
+                        result = osv_query(json.loads(key), single)
+                    except Exception:
+                        pass  # The original batch match remains usable evidence.
+                    else:
+                        observed = tuple(single.observed)
+                for name in identities[key]:
+                    prepared[name] = (result, observed)
+    for age, items in jobs_by_age.items():
+        if len(items) < 2:
+            continue
+        cves, package_cves = set(), {}
+        for name, subject, settings in items:
+            if name not in prepared:
+                scoped = owner.for_hosts(HOSTS, max_age=age)
+                try:
+                    entries = load_entries(subject, settings, scoped)
+                except Exception as error:
+                    entries = error
+                prepared[name] = (entries, tuple(scoped.observed))
+            entries, observed = prepared[name]
+            if isinstance(entries, list):
+                try:
+                    package_cves[name] = cve_ids(entries)
+                except (KeyError, TypeError, ValueError) as error:
+                    prepared[name] = (error, observed)
+                else:
+                    cves.update(package_cves[name])
+        scored, failed = {}, {}
+        for batch in epss_batches(cves):
+            scoped = owner.for_hosts(HOSTS, max_age=age)
+            try:
+                scores = epss_scores(batch, scoped)
+                scored.update({cve: (scores.get(cve), tuple(scoped.observed)) for cve in batch})
+            except Exception as error:
+                failed.update(dict.fromkeys(batch, type(error).__name__))
+        for name, _, _ in items:
+            entries, times = prepared[name]
+            if not isinstance(entries, list):
+                continue
+            ids = package_cves[name]
+            scores = {cve: scored[cve][0] for cve in ids if cve in scored and scored[cve][0] is not None}
+            observed = {stamp for cve in ids if cve in scored for stamp in scored[cve][1]}
+            errors = sorted({failed[cve] for cve in ids if cve in failed})
+            prepared[name] = (entries, (*times, *sorted(observed)), (scores, errors))
+    return prepared
+
+
+def check_prepared(subject, settings, io, prepared):
+    entries, observed, *enrichment = prepared
+    if isinstance(entries, IncompleteOSV):
+        io.observed.extend(observed)
+        result = render(subject, settings, io, entries.entries)
+        known = {row['id'] for row in entries.entries}
+        for identity, reason in sorted(entries.pending.items()):
+            if identity in known:
+                continue
+            link = 'https://osv.dev/vulnerability/' + quote(identity, safe='')
+            result['findings'].append(finding('osv-match:' + identity, Issue.OSV_MATCH,
+                identity + ' · details pending',
+                [evidence('Matched advisory', identity, 'OSV', link),
+                 evidence('Details', reason, 'OSV', link)], link))
+        result['status'] = 'partial'
+        result['note'] = 'OSV results incomplete: ' + ', '.join(sorted(entries.reasons)) + '.'
+        return result
+    if isinstance(entries, Exception):
+        raise entries
+    io.observed.extend(observed)
+    return render(subject, settings, io, entries, *enrichment)
 
 
 def group_aliases(entries):
@@ -236,11 +489,55 @@ def bounded_facts(facts, provider, advisory_url):
     return ordered
 
 
+
+def cve_ids(entries):
+    return {value for row in entries for value in (row['id'], *row.get('aliases', []))
+            if CVE.fullmatch(value)}
+
+
+def epss_batches(cves):
+    batch, length = [], 0
+    for cve in sorted(set(cves)):
+        if len(cve) > 2000:
+            # An invalid upstream identifier cannot fit into the provider protocol.
+            yield [cve]
+            continue
+        if len(batch) == 100 or length + len(cve) + bool(batch) > 2000:
+            yield batch
+            batch, length = [], 0
+        length += len(cve) + bool(batch)
+        batch.append(cve)
+    if batch:
+        yield batch
+
+
+def epss_scores(batch, io):
+    parameter = ','.join(batch)
+    if len(parameter) > 2000:
+        raise ValueError('EPSS identifier exceeds query budget')
+    data = io.json('GET', 'https://api.first.org/data/v1/epss?cve=' + parameter)
+    rows = data['data']
+    if not isinstance(rows, list) or data.get('total', len(rows)) not in (len(rows), str(len(rows))):
+        raise ValueError('Incomplete EPSS response')
+    result = {}
+    requested = set(batch)
+    for row in rows:
+        cve, day, probability = row['cve'], row['date'], float(row['epss'])
+        if cve not in requested or cve in result or not 0 <= probability <= 1 or date.fromisoformat(day).isoformat() != day:
+            raise ValueError('Invalid EPSS score')
+        result[cve] = (probability, day)
+    return result
+
+
+def load_entries(subject, settings, io):
+    return nvd.read(subject, settings, io) if 'vendor' in settings else osv(subject, settings, io)
+
+
 def check(subject, settings, io):
-    if "vendor" in settings:
-        entries = nvd.read(subject, settings, io)
-    else:
-        entries = osv(subject, settings, io)
+    return render(subject, settings, io, load_entries(subject, settings, io))
+
+
+def render(subject, settings, io, entries, enrichment=None):
     if entries is None:
         return {"status": "unsupported", "findings": [], "note": "Upstream version identity is not established."}
     provider = "NVD" if "vendor" in settings else "OSV"
@@ -265,16 +562,15 @@ def check(subject, settings, io):
             kev_ok = True
         except Exception as error:
             errors.append("KEV: " + type(error).__name__)
-        try:
-            for start in range(0, len(cves), 100):
-                data = io.json("GET", "https://api.first.org/data/v1/epss?cve=" + ",".join(cves[start : start + 100]))
-                for row in data["data"]:
-                    probability = float(row["epss"])
-                    if not 0 <= probability <= 1:
-                        raise ValueError("invalid EPSS probability")
-                    epss[row["cve"]] = (probability, row["date"])
-        except Exception as error:
-            errors.append("EPSS: " + type(error).__name__)
+        if enrichment is not None:
+            epss, failed = enrichment
+            errors.extend('EPSS: ' + reason for reason in failed)
+        else:
+            for batch in epss_batches(cves):
+                try:
+                    epss.update(epss_scores(batch, io))
+                except Exception as error:
+                    errors.append('EPSS: ' + type(error).__name__)
     findings = []
     for aliases, members in sorted(groups, key=lambda group: min(group[0])):
         members = sorted(members, key=lambda item: (item["id"], json.dumps(item, sort_keys=True)))

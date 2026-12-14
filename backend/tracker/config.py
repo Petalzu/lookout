@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, quote, urlsplit, urlunsplit
 
 from tracker import catalog
 from tracker.catalog import read_input
-from tracker.identity import request_url
+from tracker.identity import facet_name, request_url
 from tracker.monitors.commits.model import package_policies as commit_packages
 from tracker.monitors.github.model import settings as github_settings
 
@@ -85,6 +85,10 @@ def _distribution_settings(config):
 
 def _target_bindings(config):
     ids = [t['id'] for t in config['targets']]
+    for target in ids:
+        if not isinstance(target, str) or not target:
+            raise ValueError('target id must be a nonempty string')
+        facet_name('build:' + target)
     identities = [(t['repository'], t['architecture']) for t in config['targets']]
     if len(ids) != 3 or len(set(ids)) != 3 or len(set(identities)) != 3:
         raise ValueError('exactly three distinct target identities are required')
@@ -191,7 +195,10 @@ def public_source(entry):
                 u = urlsplit(value)
                 if u.scheme not in ('https', 'http') or not u.hostname:
                     continue
-                value = urlunsplit((u.scheme, u.hostname + (f':{u.port}' if u.port else ''), u.path, '', ''))
+                host = u.hostname
+                if u.netloc.rsplit('@', 1)[-1].startswith('['):
+                    host = f'[{host}]'
+                value = urlunsplit((u.scheme, host + (f':{u.port}' if u.port is not None else ''), u.path, '', ''))
             except ValueError:
                 continue
         result[key] = value

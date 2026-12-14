@@ -46,36 +46,6 @@ Add `--cov-report=xml` to write `backend/coverage.xml`.
 
 Then run [Image checks](#image-checks).
 
-After changing response models, run `python3 scripts/api-types.py` and review the
-resulting `frontend/src/lib/api.generated.ts`. `openapi-typescript` compiles the
-reachable UI schemas. `src/lib/document.ts` selects display primitives. Do not
-hand-edit generated types or copy provider models into components.
-
-Keep generated schema exports and the built SSR entry out of dead-code removal.
-
-Use `radon cc backend/tracker -s -n C` to locate complex functions. Treat scores and
-lower-confidence dead-code reports as investigation input, not deletion approval.
-
-Run `(cd frontend && npm run duplicates)` for copy/paste candidates, or
-`npm run duplicates:similar` in the same directory to include renamed blocks.
-The root `.jscpd.json` selects hand-written production code. It excludes tests and generated API types. Duplication percentages are advisory. Extract shared rules only when both copies must change together.
-Imports, provider policies and independent upgrade entrypoints may stay separate.
-Keep release behavior and project-owned contract regressions in the suite.
-Third-party tool evaluations, refactor comparisons and one-off audit experiments
-belong outside the source tree, not in permanent regression tests.
-
-Declare dependencies in `backend/pyproject.toml`. Update the runtime and test
-locks together when changing them (`uv` is a development tool):
-
-```sh
-uv pip compile backend/pyproject.toml --python-version 3.14 --python-platform linux --no-header --no-annotate -o backend/requirements.lock
-uv pip compile backend/pyproject.toml --extra test --extra quality --python-version 3.14 --python-platform linux --constraint backend/requirements.lock --no-header --no-annotate -o backend/requirements-test.lock
-```
-
-Regression tests fix their inputs, not today's upstream versions or package
-counts. Test shipped configuration against schema and policy. Freeze semantic
-clocks. Synchronize concurrent tests with events rather than elapsed sleeps.
-
 ### Image checks
 
 Build and test one image, not a running production instance:
@@ -97,7 +67,7 @@ in `Containerfile` when upgrading Node.
 Set `COVERAGE_OUTPUT_DIR` to a host directory before calling `check-image.sh` to
 collect `backend-coverage.xml`, a Cobertura report with repository-relative file paths. The script exports it
 from the read-only, offline container without a writable host mount. CI enables
-coverage; leave the variable unset for a run without coverage.
+coverage. Leave the variable unset for a run without coverage.
 
 CI always generates coverage and preserves the report artifact after successful
 native checks. The separate GitHub Code Quality upload requires that service to
@@ -117,12 +87,38 @@ Building its disposable test layer requires the package index. The runtime image
 omits test tools. The entrypoint and release tests cover persistent mounts,
 installation, migration, failed-upgrade rollback and an independent restore.
 
-The manual Release workflow publishes the same tested image after these gates pass.
-Ordinary pushes and pull requests only run CI. See [release instructions](docs/deployment.md#publish-a-release). Publication targets linux/amd64. Additional
-architectures require their own native and entrypoint checks. Package owners must
-make the GHCR package Public for anonymous pulls. Target-host isolation, real
-providers, HTTPS, reboot recovery and off-host restore drills require separate
-operator acceptance. See [Deployment](docs/deployment.md).
+Target-host isolation, real providers, HTTPS, reboot recovery and off-host restore
+require separate [operator acceptance](docs/deployment.md#acceptance-and-cleanup).
+
+## Checks by change
+
+### API contracts
+
+After changing response models, run `python3 scripts/api-types.py` and review the
+resulting `frontend/src/lib/api.generated.ts`. `openapi-typescript` compiles the
+reachable UI schemas. `src/lib/document.ts` selects display primitives. Do not
+hand-edit generated types or copy provider models into components.
+
+Keep generated schema exports and the built SSR entry out of dead-code removal.
+
+### Complex or repeated code
+
+Use `radon cc backend/tracker -s -n C` to locate complex functions. Treat scores and
+lower-confidence dead-code reports as investigation input, not deletion approval.
+
+Run `(cd frontend && npm run duplicates)` for copy/paste candidates, or
+`npm run duplicates:similar` in the same directory to include renamed blocks.
+The root `.jscpd.json` selects hand-written production code. It excludes tests and generated API types. Duplication percentages are advisory. Extract shared rules only when both copies must change together.
+Imports, provider policies and independent upgrade entrypoints may stay separate.
+Keep release behavior and project-owned contract regressions in the suite.
+Third-party tool evaluations, refactor comparisons and one-off audit experiments
+belong outside the source tree, not in permanent regression tests.
+
+### Regression tests
+
+Regression tests fix their inputs, not today's upstream versions or package
+counts. Test shipped configuration against schema and policy. Freeze semantic
+clocks. Synchronize concurrent tests with events rather than elapsed sleeps.
 
 ## Dependency updates
 
@@ -139,22 +135,33 @@ Review these ranges when a controlling tool gains support for a newer dependency
 Do not bypass conflicts with `--force`, `--legacy-peer-deps`, or disabled checks.
 
 [Dependabot](.github/dependabot.yml) proposes npm and GitHub Actions updates.
-Its groups batch changes. They do not prove compatibility or apply this policy automatically.
-Review related updates together. Keep incompatible updates unmerged until their
-consumers support them. Do not block all major updates to avoid one conflict.
+Groups batch changes, not compatibility decisions. Review related updates together.
+Leave incompatible updates unmerged until their consumers support them.
+Do not block all major updates to avoid one conflict.
 For security fixes, upgrade the affected toolchain or use a reviewed mitigation.
+
+Declare dependencies in `backend/pyproject.toml`. Update the runtime and test
+locks together when changing them (`uv` is a development tool):
+
+```sh
+uv pip compile backend/pyproject.toml --python-version 3.14 --python-platform linux --no-header --no-annotate -o backend/requirements.lock
+uv pip compile backend/pyproject.toml --extra test --extra quality --python-version 3.14 --python-platform linux --constraint backend/requirements.lock --no-header --no-annotate -o backend/requirements-test.lock
+```
+
+The frontend pins `http-cache-semantics` with an install/build-time security patch for
+GHSA-ch52-4w7c-c8xp. Its source checksum rejects unreviewed upgrades. Remove the
+patch only when `frontend/tests/http-cache.cjs` passes against unmodified upstream.
 
 ## Documentation and comments
 
-Keep instructions in their task guide and link to them elsewhere.
-Place runnable examples beside their explanations. State results and failure handling.
-Check commands, paths and links against the implementation.
+Write for a reader with a task. Lead with the model or procedure they need.
+Keep field details and optional paths available for lookup. Cut prose that repeats
+an example. Keep each instruction in one task guide and link to it elsewhere.
 
-Use one term for each concept. Write one instruction per sentence.
-State conditions before actions. Name the component that performs each action.
-Aim for at most 20 words per instruction and 25 words per descriptive sentence.
-Keep technical names, command syntax and safety conditions exact.
-Put required actions in steps, not notes.
+Place runnable examples beside their explanations. State expected results and
+failure handling. Check commands, paths and links against the implementation.
+Use one term per concept. Put conditions before actions and required actions in
+steps, not notes. Keep names, syntax and safety conditions exact.
 
 Comments explain protocol exceptions, ownership or why a simpler implementation
 would be wrong. Do not narrate code. Docstrings document a caller's non-obvious
@@ -172,6 +179,33 @@ Describe the problem and reproduction, why this fix is sufficient, checks actual
 run, and anything unverified or requiring a maintainer's decision. Do not retell
 the diff or report someone else's test results as your own.
 
-The frontend pins `http-cache-semantics` with an install/build-time security patch for
-GHSA-ch52-4w7c-c8xp. Its source checksum rejects unreviewed upgrades. Remove the
-patch only when `frontend/tests/http-cache.cjs` passes against unmodified upstream.
+## Publish a release
+
+In GitHub Actions, select **Release → Run workflow**, choose `main`, and select
+`patch` (default), `minor`, or `major`. Use `patch` for compatible fixes,
+`minor` for features, and `major` for a new major version.
+The workflow increments the highest version from the project declaration and
+stable release tags. It shows the selected version in the publication job title and run summary.
+The workflow pins the selected commit, runs the complete image checks, and
+publishes that same image as `v<VERSION>` and `sha-<commit>`. The container's OCI
+version label records the release version. A commit can be released only once.
+
+The workflow creates the tag and release. Do not create them in advance. Notes
+list commits since the previous stable tag, grouped by type, with commit links
+and a full diff. `cliff.toml` controls the format.
+
+Ordinary pushes and PRs run CI only. Production consumers follow successful
+Release runs. Only releases advance the `main` and `latest` image tags.
+Configuration and data remain on the host.
+
+Published images target linux/amd64. Each additional architecture needs native
+and entrypoint checks. Package owners must make GHCR packages Public for
+anonymous pulls.
+
+A failed release does not authorize an automatic upgrade. Re-run its failed
+jobs to finish publication with the original tested image. Once the workflow
+creates the annotated version tag, dispatching the same increment at the same
+commit also resumes the release. The tag records the original run and image
+digest. Recovery needs its artifacts (retained for seven days). If they expired
+or the recorded identities conflict, stop; do not move the tag. Publish a
+correction from a new commit with a new version.

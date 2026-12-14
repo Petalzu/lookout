@@ -89,14 +89,14 @@ def test_version_and_archive_changes_invalidate_saved_query(config, snapshot, tm
     assert before['status'] == 'pending'
     snapshot['monitors'] = {'binutils': {'requires': before}}
     db = tmp_path / 'state.sqlite3'
-    state.commit(db, snapshot)
+    state.commit(db, snapshot, previous=state.read_cached(db))
     assert state.read(db)['monitors']['binutils']['requires']['inputs'] == before['inputs']
     source['native_query']['spec_sha256'] = 'b' * 64
     assert runner.plan(config, snapshot, 'binutils', 'requires')['fingerprint'] == before['fingerprint']
     source['metadata']['sources'][0]['url'] = ROOT + 'a/v1.1.0.tar.gz'
     after = runner.plan(config, snapshot, 'binutils', 'requires')
     assert after['fingerprint'] != before['fingerprint']
-    assert not runner.same_scope(after, before, 'current')
+    assert not runner.same_release_inputs(after, before, 'current')
     source['metadata_error'] = 'retained metadata'
     assert runner.plan(config, snapshot, 'binutils', 'requires')['status'] == 'error'
 

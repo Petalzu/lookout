@@ -22,6 +22,7 @@ class StateConnectionTests(unittest.TestCase):
             {}, {'raw_status': 'succeeded'}, '2026-09-25T00:00:00+00:00')}}
         self.snapshot['components']['builds'] = state.success({}, {}, '2026-09-25T00:00:00+00:00')
         state.commit(self.db, self.snapshot)
+        self.previous = state.read_cached(self.db)
 
     def record_connections(self, fail_sql=None):
         connections = []
@@ -42,6 +43,8 @@ class StateConnectionTests(unittest.TestCase):
 
         def open_connection(*args, **kwargs):
             connection = connect(*args, factory=Connection, **kwargs)
+            connection.statements = []
+            connection.set_trace_callback(connection.statements.append)
             connections.append(connection)
             return connection
 
@@ -53,18 +56,27 @@ class StateConnectionTests(unittest.TestCase):
         with self.assertRaises(sqlite3.ProgrammingError):
             connections[0].execute('SELECT 1')
 
+    def assert_regular_write(self, connections):
+        self.assert_closed(connections)
+        connection = connections[0]
+        statements = connection.statements
+        self.assertEqual(statements[:3], ['PRAGMA synchronous=FULL', 'PRAGMA trusted_schema=OFF', 'BEGIN IMMEDIATE'])
+        self.assertEqual(statements[-1], 'COMMIT')
+        self.assertFalse(any(sql.startswith(('CREATE TABLE', 'PRAGMA journal_mode=', 'PRAGMA user_version='))
+                             for sql in statements))
+
     def heartbeat(self):
         stamp = '2026-09-25T00:01:00+00:00'
         patches = {'widget': {'target': state.success({}, {'raw_status': 'succeeded'}, stamp)}}
         component = state.success({}, {}, stamp)
-        return state.commit_build_heartbeat(self.db, self.snapshot, patches, component)
+        return state.commit_build_heartbeat(self.db, self.snapshot, patches, component, revision=self.previous[1])
 
     def test_snapshot_commit_closes_after_committing(self):
         changed = {**self.snapshot, 'generation': 7}
         connections, recording = self.record_connections()
         with recording:
-            state.commit(self.db, changed)
-        self.assert_closed(connections)
+            state.commit(self.db, changed, previous=self.previous)
+        self.assert_regular_write(connections)
         self.assertEqual(state.read(self.db), changed)
 
     def test_missing_database_is_a_cold_start_without_creating_it(self):
@@ -100,15 +112,16 @@ class StateConnectionTests(unittest.TestCase):
         changed = {**self.snapshot, 'generation': 7}
         connections, recording = self.record_connections('INSERT OR REPLACE INTO snapshot_clock')
         with recording, self.assertRaises(sqlite3.OperationalError):
-            state.commit(self.db, changed)
+            state.commit(self.db, changed, previous=self.previous)
         self.assert_closed(connections)
+        self.assertEqual(connections[0].statements[-1], 'ROLLBACK')
         self.assertEqual(state.read(self.db), self.snapshot)
 
     def test_heartbeat_closes_after_committing(self):
         connections, recording = self.record_connections()
         with recording:
             self.assertTrue(self.heartbeat())
-        self.assert_closed(connections)
+        self.assert_regular_write(connections)
         actual = state.read(self.db)
         self.assertEqual(actual['components']['builds']['fetched_at'], '2026-09-25T00:01:00+00:00')
         self.assertEqual(actual['generation'], self.snapshot['generation'])
@@ -144,9 +157,19 @@ class StateConnectionTests(unittest.TestCase):
         before = deepcopy(self.snapshot)
         connections, recording = self.record_connections()
         with recording:
-            self.assertFalse(state.commit_build_heartbeat(self.db, self.snapshot, {}, {'error': 'offline'}))
+            self.assertFalse(state.commit_build_heartbeat(self.db, self.snapshot, {}, {'error': 'offline'}, revision=self.previous[1]))
         self.assertEqual(connections, [])
         self.assertEqual(self.snapshot, before)
+
+    def test_stale_heartbeat_cannot_relabel_newer_observations(self):
+        changed = deepcopy(self.snapshot)
+        changed['builds']['widget']['target']['raw_status'] = 'failed'
+        state.commit(self.db, changed, previous=self.previous)
+        before = self.db.read_bytes()
+        with self.assertRaisesRegex(ValueError, 'stale heartbeat'):
+            self.heartbeat()
+        self.assertEqual(self.db.read_bytes(), before)
+        self.assertEqual(state.read(self.db), changed)
 
     def test_decode_does_not_block_writer_or_mix_snapshot_revisions(self):
         _, revision = state.read_cached(self.db)

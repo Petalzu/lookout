@@ -2,7 +2,7 @@
 import re
 from urllib.parse import quote
 
-from tracker.identity import from_package
+from tracker.identity import from_package, valid_go_module_path
 from tracker.monitors.source.release import semver
 from tracker.providers.go_mod import retractions, version_key
 from tracker.providers.model import Release, UnsupportedRelease
@@ -12,9 +12,7 @@ HOSTS = {'api.deps.dev', 'proxy.golang.org'}
 
 def project(settings):
     if (not isinstance(settings, dict) or set(settings) != {'go'}
-            or not isinstance(settings['go'], str) or len(settings['go']) > 512
-            or not re.fullmatch(r'[A-Za-z0-9.-]+\.[A-Za-z0-9.-]+/[A-Za-z0-9_./+~-]+', settings['go'])
-            or any(p in ('', '.', '..') for p in settings['go'].split('/'))):
+            or not valid_go_module_path(settings['go'])):
         raise ValueError('monitor requires a Go module identity')
     return settings['go']
 
@@ -48,8 +46,13 @@ def proxy_base(name):
     return 'https://proxy.golang.org/' + quote(escaped, safe='/!')
 
 
+def proxy_version(version):
+    escaped = re.sub('[A-Z]', lambda match: '!' + match[0].lower(), version)
+    return quote(escaped, safe='!')
+
+
 def verified_version(base, version, current, io):
-    observed = io.json('GET', base + '/@v/' + quote(version, safe='') + '.info', min_interval=0.25)
+    observed = io.json('GET', base + '/@v/' + proxy_version(version) + '.info', min_interval=0.25)
     canonical = observed.get('Version')
     # Accept +incompatible only when the proxy verifies the same pre-modules tag.
     compatible = version + '+incompatible' if '+' not in version and current[0][0] >= 2 else version
@@ -67,7 +70,7 @@ def module_document(settings, version, io):
         raise UnsupportedRelease('Current source version does not establish an exact Go release.') from error
     base = proxy_base(name)
     canonical = verified_version(base, version, current, io)
-    url = base + '/@v/' + quote(canonical, safe='') + '.mod'
+    url = base + '/@v/' + proxy_version(canonical) + '.mod'
     return io.text(url, min_interval=0.25), url
 
 
@@ -93,7 +96,7 @@ def withdrawal(settings, version, io):
     else:
         latest = io.json('GET', base + '/@latest', min_interval=0.25)['Version']
         version_key(latest)
-    url = base + '/@v/' + quote(latest, safe='') + '.mod'
+    url = base + '/@v/' + proxy_version(latest) + '.mod'
     document = io.text(url, min_interval=0.25)
     ranges = retractions(document, name)
     yanked = any(low <= current <= high for low, high in ranges)

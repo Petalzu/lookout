@@ -125,7 +125,7 @@ def test_new_monitor_uses_existing_runner_projection_and_api(config, snapshot, m
     from tests.conftest import ProjectedClient
 
     db = tmp_path / "state.db"
-    state.commit(db, snapshot)
+    state.commit(db, snapshot, previous=state.read_cached(db))
     client = ProjectedClient(create_app(db))
     response = client.get(query_url('/api/v2/packages', {'maintenance': 'NewSignal'}))
     assert response.status_code == 200
@@ -215,7 +215,7 @@ def test_buildsystem_configuration_not_frontend_categories(snapshot, tmp_path):
     snapshot['specs']['binutils'] = {'metadata': {'name': 'binutils', 'buildsystem': 'new-buildsystem'}}
     snapshot['specs']['foo3'] = {'metadata': {'name': 'foo3', 'buildsystem': None}}
     snapshot['presentation'] = {'buildsystems': {'new-buildsystem': {'background': '#123456', 'foreground': '#ffffff'}}}
-    db = tmp_path/'state.db';state.commit(db, snapshot);client = ProjectedClient(create_app(db))
+    db = tmp_path/'state.db';state.commit(db, snapshot, previous=state.read_cached(db));client = ProjectedClient(create_app(db))
     result = client.get(query_url('/api/v2/packages', {'buildsystem': 'new-buildsystem'})).json()
     assert result['total'] == 1 and result['items'][0]['monitors']['source']['data']['buildsystem'] == 'new-buildsystem'
     assert result['presentation'] == {'buildsystems': {
@@ -285,12 +285,13 @@ def test_monitor_batch_fairness_and_partial_publication(config, snapshot, monkey
             VERSION=1, HOSTS=set(), inputs=lambda package, configured: {}, check=check))
     config.update(monitors={'enabled':['first','second'], 'batch_size':2, 'workers':1}, config_digest='fixture', nv_digest='fixture')
     monkeypatch.setattr(monitor.cfg, 'require_unchanged', lambda config, path: None)
-    db = tmp_path/'state.db';state.commit(db, snapshot)
-    commit = state.commit
-    def capture(path, new, **kwargs):
-        published.append(deepcopy(new))
-        return commit(path, new, **kwargs)
-    monkeypatch.setattr(state, 'commit', capture)
+    db = tmp_path/'state.db';state.commit(db, snapshot, previous=state.read_cached(db))
+    commit = state.commit_monitors
+    def capture(path, fields, **kwargs):
+        result = commit(path, fields, **kwargs)
+        published.append(state.read(path))
+        return result
+    monkeypatch.setattr(state, 'commit_monitors', capture)
     result = monitor.collect(config, 'unused', db, io=FixtureIO({}))
     assert Counter(calls) == {'first': 1, 'second': 1}
     assert len(published) >= 3
@@ -354,7 +355,7 @@ def test_facets_follow_search_other_filter_and_view_not_pagination(snapshot, tmp
             }
         }
     db = tmp_path / "state.db"
-    state.commit(db, snapshot)
+    state.commit(db, snapshot, previous=state.read_cached(db))
     client = ProjectedClient(create_app(db))
     def listing(filters, **parameters):
         response = client.get(query_url('/api/v2/packages', filters, **parameters))
@@ -504,7 +505,7 @@ def test_heartbeat_drains_batches_then_does_not_write(config, snapshot, monkeypa
     config.update(monitors={'enabled':['fixture'], 'batch_size':1, 'workers':1},
                   config_digest='fixture', nv_digest='fixture')
     monkeypatch.setattr(monitor.cfg, 'require_unchanged', lambda config, path: None)
-    db=tmp_path/'state.db';state.commit(db,snapshot)
+    db=tmp_path/'state.db';state.commit(db,snapshot, previous=state.read_cached(db))
     for _ in snapshot['sources']:
         monitor.collect(config,'unused',db,io=FixtureIO({}))
     assert calls and len(calls)==len(set(calls))
@@ -522,7 +523,63 @@ def test_failed_check_uses_attempt_backoff(config, snapshot, monkeypatch, tmp_pa
         VERSION=1,HOSTS=set(),inputs=lambda *args:{},check=check))
     config.update(monitors={'enabled':['fixture'],'batch_size':100},config_digest='fixture',nv_digest='fixture')
     monkeypatch.setattr(monitor.cfg, 'require_unchanged', lambda config, path: None)
-    db=tmp_path/'state.db';state.commit(db,snapshot)
+    db=tmp_path/'state.db';state.commit(db,snapshot, previous=state.read_cached(db))
     monitor.collect(config,'unused',db,io=FixtureIO({}));count=len(calls)
     monitor.collect(config,'unused',db,io=FixtureIO({}))
     assert count>0 and len(calls)==count
+
+
+def test_eol_official_purl_mapping_requires_unique_product_and_cycle():
+    from datetime import date
+    from types import SimpleNamespace
+
+    purl = 'pkg:pypi/widget'
+    rows = [{'identifier': purl, 'product': {'name': 'widget'}}]
+    releases = [{'name': '1.2', 'latest': {'name': '1.2.9'}, 'eolFrom': '2025-01-01'}]
+    requests = []
+
+    def get(method, url):
+        requests.append(url)
+        return {'result': rows if url == monitor_eol.MAPPING_URL else {'releases': releases}}
+
+    io = SimpleNamespace(today=date(2026, 1, 1), json=get)
+    settings = monitor_eol.inputs({'identity': {'source': 'pypi', 'pypi': 'Widget'}}, None)
+    assert settings == {'purl': purl}
+    result = monitor_eol.check({'version': '1.2.1'}, settings, io)
+    assert result['status'] == 'ok'
+    assert result['findings'][0]['id'] == 'cycle:1.2'
+    releases.append({'name': '1', 'latest': {'name': '1.2.9'}})
+    assert monitor_eol.check({'version': '1.2.1'}, settings, io)['status'] == 'unsupported'
+    explicit = {'product': 'widget', 'cycle_parts': 2}
+    assert monitor_eol.check({'version': '1.2.1'}, explicit, io)['status'] == 'ok'
+    rows.append({'identifier': purl, 'product': {'name': 'another-widget'}})
+    requests.clear()
+    assert monitor_eol.check({'version': '1.2.1'}, settings, io)['status'] == 'unsupported'
+    assert requests == [monitor_eol.MAPPING_URL]
+
+
+def test_tests_disabled_facet_and_source_evidence(snapshot, tmp_path):
+    from tests.conftest import ProjectedClient
+    from tracker.api import create_app
+
+    excerpt = '  # <test>\n'
+    snapshot['specs']['binutils'] = {'metadata': {'name': 'binutils', 'target_checks': {
+        'riscv64': {'state': 'comments', 'excerpt': excerpt, 'disabled_by': {'line': 42}}, 'x86_64': {'state': 'nonempty'}}}}
+    for name, reference in [('foo3', 'empty'), ('foo4', 'unresolved'), ('unknown', 'nonempty')]:
+        snapshot['specs'][name] = {'metadata': {'name': name, 'target_checks': {
+            'riscv64': {'state': 'empty'}, 'x86_64': {'state': reference}}}}
+    db = tmp_path / 'state.db'
+    state.commit(db, snapshot, previous=state.read_cached(db))
+    client = ProjectedClient(create_app(db))
+    rows = client.get(query_url('/api/v2/packages', {'maintenance': 'TestsDisabled'})).json()
+    assert rows['total'] == rows['maintenance_labels']['TestsDisabled'] == 1
+    assert rows['items'][0]['name'] == 'binutils'
+    assert excerpt not in str(rows['items'])
+    reference = client.get('/api/v2/packages/foo4').json()['monitors']['source']
+    assert 'x86_64 %check: final BuildSystem macro unavailable' in reference['check']['note']
+    assert not reference['data'].get('tests_disabled')
+    doc = client.get('/api/ui/packages/binutils').json()
+    tag, = (signal for signal in doc['signals'] if signal['text'] == 'TestsDisabled')
+    section, = (s for s in doc['sections'] if '#' + s['id'] == tag['href'])
+    assert section['excerpt'] == excerpt
+    assert section['notes'] == ['The riscv64 %check section contains only comments. The %check replacement at SPEC line 42 suppresses the BuildSystem check. The x86_64 section contains commands.']

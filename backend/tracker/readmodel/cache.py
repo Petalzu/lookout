@@ -6,7 +6,6 @@ own freshness deadline, and never modifies the database or invokes collectors.
 import logging
 import threading
 import time
-from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,20 +16,6 @@ from tracker.readmodel import snapshot as view
 from tracker.storage import Revision
 
 LOG = logging.getLogger(__name__)
-
-
-def failure_groups(rows):
-    counts = Counter()
-    for row in rows:
-        for name, observation in row['monitors'].items():
-            check = observation['check']
-            reasons = set(check.get('failures') or [])
-            if check.get('error'):
-                reasons.add(check['error'])
-            for reason in reasons:
-                counts[name, reason] += 1
-    return [{'monitor': name, 'error': reason, 'packages': count}
-            for (name, reason), count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))]
 
 
 @dataclass(frozen=True)
@@ -82,7 +67,6 @@ class ProjectionCache:
         signature = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
         expired = old is None or (old.deadline is not None and now >= old.deadline)
         backwards = self._last_seen is not None and now < self._last_seen
-        self._last_seen = now
         changed = old is None or signature != old.signature
         clock_only = False
         if changed:
@@ -108,8 +92,10 @@ class ProjectionCache:
             statistics = {
                 'source_versions': sum(bool(row['monitors']['source']['data']['version']) for row in rows),
                 'components': view.component_status(snapshot['components']),
+                'monitor_refresh': snapshot.get('monitor_refresh'),
                 'monitor_coverage': index.monitor_coverage(),
-                'failure_groups': failure_groups(rows),
+                'failure_groups': index.failure_groups(),
+                'upstream_freshness': view.upstream_freshness(snapshot),
                 'upstream_failures': view.upstream_failures(
                     (row['name'], row['monitors']['version']['data']['upstream']) for row in rows),
             }
@@ -121,6 +107,9 @@ class ProjectionCache:
         else:
             with self._publishing:
                 self._error = None
+
+        # Failed refreshes must retain the previous clock invalidation boundary.
+        self._last_seen = now
 
     def _read(self):
         """Borrow one complete projection; callers must not mutate its contents.
@@ -145,6 +134,16 @@ class ProjectionCache:
     def read(self):
         prepared, collection = self._read()
         return prepared.snapshot, prepared.index, collection
+
+    def read_readiness(self):
+        prepared, collection = self._read()
+        reasons = view.readiness_reasons(prepared.snapshot, self.now(), prepared.statistics['upstream_freshness'])
+        notice = collection.get('projection_notice')
+        if notice:
+            reasons.append('projection_unavailable')
+        return {'status': 'degraded' if reasons else 'ready', 'packages': len(prepared.index.rows),
+                'generation': collection['generation'], 'last_attempt': collection['last_attempt'],
+                'projection_notice': notice, 'reasons': reasons}
 
     def read_status(self):
         prepared, collection = self._read()

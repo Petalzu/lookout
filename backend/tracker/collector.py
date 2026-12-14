@@ -1,6 +1,7 @@
 """A bounded, single-writer collection command, independent of HTTP request handling."""
 import argparse
 import concurrent.futures
+import hashlib
 import json
 from copy import deepcopy
 from datetime import datetime
@@ -9,6 +10,7 @@ from urllib.parse import quote
 from tracker import config as cfg
 from tracker import state
 from tracker.monitors.build import obs
+from tracker.monitors.schedule import Schedule
 from tracker.monitors.source import git as spec_git
 from tracker.monitors.source import rpm as native_spec
 from tracker.monitors.version import nvchecker as nv
@@ -145,6 +147,16 @@ def collect(config, old, client, now, source_limit=None):
         refresh_success_versions(config, new, client, now)
     return new
 
+def build_coverage(previous, covered, expected, error, now):
+    previous = {k: v for k, v in previous.items() if k != 'partial_coverage'}
+    if error is None and covered == expected:
+        return state.success(previous, {}, now)
+    component = state.failure(previous, error or 'OBS target/package result unavailable', now)
+    if covered:
+        component['partial_coverage'] = True
+    return component
+
+
 def refresh_builds(config, old, client, now=None):
     """Return only status-owned patches from one project-wide request."""
     builds = {name: {} for name in old['inventory']}
@@ -156,7 +168,7 @@ def refresh_builds(config, old, client, now=None):
         results, error = None, 'OBS build result unavailable: ' + type(exc).__name__
     # Timestamp the response, not the start of a potentially slow request.
     now = now or state.utcnow()
-    complete = results is not None
+    covered = 0
     for target in config['targets']:
         tid = target['id']
         values = results.get(tid) if results is not None else None
@@ -164,16 +176,13 @@ def refresh_builds(config, old, client, now=None):
             previous = {key: value for key, value in old['builds'].get(name, {}).get(tid, {}).items()
                         if key in state.BUILD_FIELDS['builds']}
             if values is not None and name in values:
+                covered += 1
                 builds[name][tid] = state.success(previous, values[name], now)
             else:
-                complete = False
                 builds[name][tid] = state.failure(
                     previous, error or 'OBS target/package result unavailable', now)
-        if values is None:
-            complete = False
-    prior = old['components'].get('builds', {})
-    component = (state.success(prior, {}, now) if complete else
-        state.failure(prior, error or 'OBS target/package result unavailable', now))
+    component = build_coverage(old['components'].get('builds', {}), covered,
+                               len(builds) * len(config['targets']), error, now)
     return {'builds': builds, 'components': {'builds': component}}
 
 
@@ -215,7 +224,7 @@ def refresh_success_versions(config, snapshot, client, now):
             # source.version or an unrelated architecture/build's binary.
             fact['last_success'] = {**success, 'version_error': f'RPM version unavailable: {type(error).__name__}'}
 
-def merge_upstreams(config, latest, tracks, error, now, selected=None):
+def _upstream_changes(config, latest, tracks, error, now, selected=None):
     """Merge into the newest snapshot: a slow upstream run must not rewind OBS."""
     if latest.get('obs') and latest['obs'] != config['obs']:
         raise ValueError('OBS scope changed while checking upstreams')
@@ -224,57 +233,77 @@ def merge_upstreams(config, latest, tracks, error, now, selected=None):
                   bindings={name: cfg.binding(config, name) for name in config.get('packages', {})})
     components = {}
     if selected is None:
-        prior = {**latest['components'].get('nvchecker', {}),
+        prior = {**latest['components'].get('nvchecker', {}), 'command_error': error,
                  'options_fingerprint': cfg.track_fingerprint(config.get('native_options', {}))}
         components['nvchecker'] = (state.failure(prior, error or 'some upstream tracks failed', now)
             if error or any(t.get('error') for t in tracks.values()) else state.success(prior, {}, now))
-    return state.merge(latest, 'upstreams', fields, components)
+    return fields, components
 
 
-def refresh_specs(config, old_specs, names, logs, now, describe=native_spec.describe, *, observed_at=None, tree_head=None):
-    """Rebuild per-package SPEC entries from one already-computed changelog map.
+def _check_retry(fact):
+    checks = (fact.get('metadata') or {}).get('target_checks', {})
+    return any(check.get('error') for check in checks.values())
 
-    `logs` is spec_git.changelogs() output: every package's changelog from a single
-    history traversal. Each package's head is its newest bucketed commit; when it is
-    unchanged and metadata already parsed cleanly, the librpm parse is skipped (the
-    only real per-package cost). Changed or previously failed packages are re-read and
-    re-parsed. Resolver and macro provenance changes also invalidate cached metadata;
-    keeping a commit fixed is not enough to prove the parser environment is unchanged.
-    If history is unavailable, tree_head identifies the verified input tree while
-    logs retain earlier history. Per-package parse failures remain explicit.
-    """
+
+SPEC_RETRY = Schedule(interval_seconds=3600, retry_seconds=300, max_retry_seconds=3600)
+
+
+def _spec_failed(fact):
+    return bool(fact.get('error') or fact.get('metadata') is None or _check_retry(fact))
+
+
+def _spec_retry_due(fact, now):
+    attempt = fact.get('parse_attempt')
+    return _spec_failed(fact) and (not attempt or SPEC_RETRY.due(attempt, attempt['fingerprint'], now))
+
+
+def _record_spec_attempt(entry, previous, fingerprint, now):
+    entry.pop('parse_attempt', None)
+    if _spec_failed(entry):
+        old = previous.get('parse_attempt') or {}
+        failures = old.get('failures', 0) if old.get('fingerprint') == fingerprint else 0
+        entry['parse_attempt'] = {'fingerprint': fingerprint, 'attempted_at': now,
+                                  'status': 'error', 'failures': failures + 1}
+
+
+def refresh_specs(config, old_specs, names, logs, now, describe=native_spec.describe, *, observed_at=None, tree_head=None, catalogue=None):
+    """Parse pinned inputs; cache identity is independent of display history."""
     spec = config['spec']
     repo, git = spec['repo'], spec.get('git', 'git')
     if not repo:
         return old_specs
     macros = [item for package in spec_git.macro_packages(spec)
-              for item in spec_git.read_macros(repo, package, git=git)]
+              for item in spec_git.read_macros(repo, package, git=git, revision=tree_head or 'HEAD')]
+    if spec.get('macro_package'):
+        macros.extend(spec_git.provider_macros(repo, revision=tree_head or 'HEAD', git=git))
     native_spec.validate_macros(macros)
+    runtime = native_spec.runtime_identity()
     origin = {k: spec.get(k) for k in ('url', 'branch', 'source_url_template')}
     observed_at = observed_at or now
     result = {}
-    for name in names:
+    for name, data in spec_git.spec_contents(repo, names, catalogue or {}, git, tree_head or 'HEAD'):
         previous = old_specs.get(name, {})
         entries = logs.get(name, [])
         head = tree_head or (entries[0]['commit'] if entries else None)
-        previous_context = previous.get('native_query', {}).get('context', {})
         source_names = spec.get('local_sources', {}).get(name, [])
-        same_parser = (previous_context.get('resolver') == native_spec.RESOLVER
-                       and previous_context.get('additional_macros') == [provenance for provenance, _ in macros]
-                       and [p['name'] for p in previous_context.get('local_sources', [])] == source_names)
-        if (head is not None and previous.get('head') == head and same_parser
-                and previous.get('metadata') is not None and not previous.get('error')):
-            # SPECS/<name> unchanged since last observation: refresh changelog only, skip parsing.
-            result[name] = state.success(previous, {'head': head, 'changelog': entries,
-                                                     'metadata': previous['metadata'], 'source_origin': origin}, observed_at)
-            result[name]['attempted_at'] = now
-            continue
-        data = spec_git.read_spec(repo, name, git=git)
+        input_fingerprint = None
         try:
-            inputs = {'local_sources': spec_git.read_local_sources(repo, name, source_names, git)} if source_names else {}
+            inputs = {'local_sources': spec_git.read_local_sources(repo, name, source_names, git, revision=tree_head or 'HEAD')} if source_names else {}
         except ValueError:
             described = {'metadata': None, 'metadata_error': 'Configured local SPEC inputs unavailable or invalid'}
         else:
+            input_fingerprint = cfg.track_fingerprint({
+                'resolver': native_spec.RESOLVER, 'runtime': runtime,
+                'spec': hashlib.sha256(data).hexdigest() if data is not None else None,
+                'macros': [provenance for provenance, _ in macros],
+                'local_sources': [provenance for provenance, _ in inputs.get('local_sources', [])],
+            })
+            if (data is not None and previous.get('input_fingerprint') == input_fingerprint
+                    and previous.get('metadata') is not None and not previous.get('error') and not _check_retry(previous)):
+                result[name] = state.success(previous, {'head': head, 'changelog': entries,
+                                                         'source_origin': origin}, observed_at)
+                result[name]['attempted_at'] = now
+                continue
             try:
                 described = describe(data, macros=macros, **inputs) if data is not None else {
                     'metadata': None, 'metadata_error': 'SPEC not found in clone'}
@@ -293,8 +322,9 @@ def refresh_specs(config, old_specs, names, logs, now, describe=native_spec.desc
             entry = state.success(previous, {'head': head, 'changelog': entries,
                                             'metadata': described['metadata'],
                                             'native_query': described.get('native_query', {}),
-                                            'source_origin': origin}, observed_at)
+                                            'input_fingerprint': input_fingerprint, 'source_origin': origin}, observed_at)
             entry['attempted_at'] = now
+        _record_spec_attempt(entry, previous, input_fingerprint, now)
         result[name] = entry
     return result
 
@@ -338,13 +368,18 @@ def check_specs(config, db, describe=native_spec.describe):
         if ok or offline:
             error = head_error
             if not error and head:
+                catalogue = None
                 if prior.get('catalog_head') == head:
                     names = list(specs)
                 else:
-                    names, error = spec_git.packages(repo, head, git)
-                names = names if names is not None else []
+                    catalogue, error = spec_git.spec_catalogue(repo, head, git)
+                    names = sorted(catalogue or {})
+                try:
+                    runtime = native_spec.runtime_identity()
+                except native_spec.MacroInputError as failure:
+                    runtime, error = None, str(failure)
                 fingerprint = cfg.track_fingerprint({
-                    'resolver': native_spec.RESOLVER,
+                    'resolver': native_spec.RESOLVER, 'runtime': runtime, 'selection': 'tree-diff-v1', 'history_version': spec_git.HISTORY_VERSION,
                     **{key: spec.get(key) for key in ('url', 'branch', 'source_url_template',
                                                      'macro_package', 'extra_macro_packages', 'local_sources', 'changelog_limit')},
                 })
@@ -352,26 +387,28 @@ def check_specs(config, db, describe=native_spec.describe):
                                and prior.get('input_fingerprint') == fingerprint
                                and spec_git.is_ancestor(repo, prior.get('head'), head, git))
                 logs = {}
+                changed = set()
                 history_error = None
                 if not error and incremental and prior['head'] != head:
+                    changed, error = spec_git.changed_packages(repo, prior['head'], head, git)
                     logs, history_error = spec_git.changelogs(repo, spec['changelog_limit'], git=git,
-                                                             since=prior['head'])
-                if incremental and any(package in logs for package in spec_git.macro_packages(spec)):
+                                                             since=prior['head'], revision=head)
+                if incremental and changed.intersection(spec_git.macro_packages(spec) + spec_git.provider_packages()):
                     incremental = False
                 if not error and not incremental:
-                    logs, history_error = spec_git.changelogs(repo, spec['changelog_limit'], git=git)
+                    logs, history_error = spec_git.changelogs(repo, spec['changelog_limit'], git=git, revision=head)
                     selected = set(names)
                 else:
                     added = set(names) - specs.keys()
                     retry = {name for name, fact in specs.items()
-                             if fact.get('error') or fact.get('metadata') is None} & set(names)
+                             if _spec_retry_due(fact, datetime.fromisoformat(now))} & set(names)
                     if (added or retry) and not error and not history_error:
                         history_names = added | retry
                         history, history_error = spec_git.changelogs(
                             repo, spec['changelog_limit'], git=git,
-                            names=None if history_names == set(names) else sorted(history_names))
+                            names=None if history_names == set(names) else sorted(history_names), revision=head)
                         logs.update(history)
-                    selected = (set(logs) | added | retry) & set(names)
+                    selected = (changed | set(logs) | added | retry) & set(names)
                     for name in selected - added:
                         combined = {entry['commit']: entry for entry in
                                     logs.get(name, []) + specs.get(name, {}).get('changelog', [])}
@@ -385,7 +422,7 @@ def check_specs(config, db, describe=native_spec.describe):
                     try:
                         refreshed = refresh_specs(config, specs, sorted(selected), logs, now, describe,
                                                   observed_at=prior['fetched_at'] if offline else now,
-                                                  tree_head=head if history_error else None)
+                                                  tree_head=head, catalogue=catalogue)
                     except (spec_git.MacroReadError, native_spec.MacroInputError) as failure:
                         error = str(failure)
                     else:
@@ -394,7 +431,7 @@ def check_specs(config, db, describe=native_spec.describe):
                             error = changed_error or 'SPEC HEAD changed during parsing'
                         else:
                             specs = {name: refreshed[name] if name in refreshed else
-                                     specs[name] if offline else state.success(specs[name], {}, now)
+                                     specs[name] if offline or _spec_failed(specs[name]) else state.success(specs[name], {}, now)
                                      for name in names}
                             context = {'head': head, 'catalog_head': head, 'input_fingerprint': fingerprint,
                                        'mode': 'incremental' if incremental else 'full',
@@ -436,8 +473,8 @@ def check_upstreams(config, config_path, db, run_nv=nv.run, tracks=None, attempt
             with state.writer_lock(db, timeout=60):
                 guard()
                 previous = state.read_cached(db)
-                latest = merge_upstreams(config, previous[0], completed, None, now, selected=list(completed))
-                state.commit(db, latest, previous=previous)
+                fields, components = _upstream_changes(config, previous[0], completed, None, now, selected=list(completed))
+                state.commit_upstreams(db, fields, components, previous=previous)
         if due and not selected:
             tracks, error = {}, None
         elif selected is None:
@@ -462,22 +499,23 @@ def check_upstreams(config, config_path, db, run_nv=nv.run, tracks=None, attempt
                     if attempt is not None:
                         attempt.update(selected_track_count=0, track_errors={}, command_error=None)
                     return latest
-                snapshot = merge_upstreams(config, latest, retained, error, now)
+                fields, components = _upstream_changes(config, latest, retained, error, now)
                 # The oldest successful member dates total coverage. A subset must
                 # not relabel untouched tracks as freshly checked.
                 successes = [fact.get('fetched_at') for fact in retained.values()]
                 prior = latest['components'].get('nvchecker', {})
                 complete = len(retained) == len(config['native']) and all(successes)
                 component = {**prior, 'attempted_at': now, 'selected_track_count': len(selected or ()),
+                             'command_error': error,
                              'options_fingerprint': cfg.track_fingerprint(config.get('native_options', {})),
                              'error': error or ('some upstream tracks failed' if not complete or
                                                any(fact.get('error') for fact in retained.values()) else None)}
                 if complete:
                     component['fetched_at'] = min(successes, key=datetime.fromisoformat, default=now)
-                snapshot['components']['nvchecker'] = component
+                components['nvchecker'] = component
             else:
-                snapshot = merge_upstreams(config, latest, tracks, error, now, selected)
-            state.commit(db, snapshot, previous=previous)
+                fields, components = _upstream_changes(config, latest, tracks, error, now, selected)
+            snapshot = state.commit_upstreams(db, fields, components, previous=previous)
         if attempt is not None:
             attempt.update(selected_track_count=len(tracks),
                            track_errors={name: fact['error'] for name, fact in tracks.items() if fact.get('error')},
@@ -529,7 +567,14 @@ def collect_builds(config, db):
             patches = {name: facts for name, facts in observed['builds'].items()
                        if name in latest['inventory']}
             component = observed['components']['builds']
-            if state.commit_build_heartbeat(db, latest, patches, component):
+            if old['inventory'].keys() != latest['inventory'].keys():
+                # The response was checked against the inventory at request start.
+                covered = sum(not fact.get('error') for targets in patches.values() for fact in targets.values())
+                error = component.get('error') if not component.get('partial_coverage') else None
+                component = build_coverage(latest['components'].get('builds', {}), covered,
+                                           len(latest['inventory']) * len(latest['targets']),
+                                           error, component['attempted_at'])
+            if state.commit_build_heartbeat(db, latest, patches, component, revision=previous[1]):
                 snapshot = state.read(db)
             else:
                 snapshot = state.merge(latest, 'builds', {'builds': patches}, {'builds': component})
@@ -601,6 +646,8 @@ def main():
     if collection_errors != errors:
         result['collection_errors'] = collection_errors
     print(json.dumps(result, ensure_ascii=False))
+    if args.only == 'builds' and errors and snapshot['components']['builds'].get('partial_coverage'):
+        return obs.PARTIAL_COVERAGE_EXIT
     return 2 if errors else 0
 
 if __name__ == '__main__':

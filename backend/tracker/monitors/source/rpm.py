@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import selectors
 import signal
 import socket
@@ -10,13 +11,14 @@ import sys
 import threading
 import time
 from contextlib import suppress
+from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import quote
 
 from tracker.state import usable_version
 
-RESOLVER = 10  # cache epoch for parser and runtime macro changes
+RESOLVER = 14  # cache epoch for parser and runtime macro changes
 _SIZE_LIMIT = 1024 * 1024
 MACRO_FILE_LIMIT = 64
 MACRO_BYTES_LIMIT = 4 * 1024 * 1024
@@ -24,6 +26,27 @@ _TIMEOUT = 5.0
 _MAX_OUTPUT = 256 * 1024
 _MAX_STDERR = 16 * 1024
 _WORKERS = threading.BoundedSemaphore(4)
+
+
+@cache
+def runtime_identity():
+    """Identity of the immutable image's parser packages, macros and worker code."""
+    try:
+        packages = subprocess.run(['rpm', '-qa', '--qf', '%{NAME} %{EVR}.%{ARCH}\n'],
+                                  capture_output=True, check=True, timeout=10).stdout
+        digest = hashlib.sha256(b'\n'.join(sorted(packages.splitlines())))
+        roots = (Path('/usr/lib/rpm'), Path('/etc/rpm'))
+        files = [path for root in roots if root.exists() for path in root.rglob('*') if path.is_file()]
+        files.extend(path for path in Path(__file__).with_name('macrosets').rglob('*')
+                     if path.is_file() and path.name != 'LICENSE')
+        files.extend(Path(__file__).with_name(name) for name in ('rpm.py', 'spec_worker.py', 'spec_sandbox.py'))
+        for path in sorted(files):
+            digest.update(str(path).encode() + b'\0')
+            with path.open('rb') as stream:
+                digest.update(hashlib.file_digest(stream, 'sha256').digest())
+        return digest.hexdigest()
+    except (OSError, subprocess.SubprocessError) as error:
+        raise MacroInputError('Native parser runtime identity unavailable') from error
 
 
 def macro_paths(settings, project, index):
@@ -43,7 +66,7 @@ def _kill_group(process):
     process.wait()
 
 
-def _run(inputs, work):
+def _run(inputs, work, target):
     reader, writer = socket.socketpair()
     write_fd = writer.fileno()
     process = None
@@ -52,7 +75,7 @@ def _run(inputs, work):
                        'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8', 'TZ': 'UTC',
                        'PYTHONDONTWRITEBYTECODE': '1'}
         process = subprocess.Popen([sys.executable, '-I', str(Path(__file__).with_name('spec_worker.py')),
-                                    str(inputs), str(work), str(write_fd)], cwd=work,
+                                    str(inputs), str(work), str(write_fd), target or '', 'version' if target is None else 'describe'], cwd=work,
                                    env=environment, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                    pass_fds=(write_fd,), close_fds=True, start_new_session=True)
@@ -108,10 +131,15 @@ def _run(inputs, work):
                     raise ValueError('unconfined result')
             if result['error'] is None:
                 values = result['values']
-                if context is None or set(values) != {'name', 'version', 'summary', 'license', 'url', 'description', 'sources', 'go_module', 'buildsystem'}:
+                if context is None or set(values) != {'name', 'version', 'summary', 'license', 'url', 'description', 'sources', 'go_module', 'buildsystem', 'check_state', 'check_excerpt'}:
                     raise ValueError('unexpected metadata')
                 if not all(v is None or isinstance(v, str) for k, v in values.items() if k != 'sources'):
                     raise ValueError('non-string metadata')
+                if (values['check_state'] not in ((None,) if target is None else ('absent', 'empty', 'comments', 'nonempty', 'unresolved'))
+                        or (target and context['target'] != target)
+                        or (values['check_excerpt'] is not None and
+                            (values['check_state'] != 'comments' or len(values['check_excerpt']) > 4112))):
+                    raise ValueError('invalid check evidence')
                 if (not isinstance(values['sources'], list) or len(values['sources']) > 4096
                         or any(not isinstance(v, dict) or set(v) != {'number', 'url'}
                                or type(v['number']) is not int or v['number'] < 0
@@ -155,7 +183,7 @@ def validate_macros(macros):
             raise MacroInputError('native macro content does not match its pinned hash')
 
 
-def _parse(spec, macros, local_sources=()):
+def _parse(spec, macros, local_sources=(), *, target=None):
     if len(spec) > _SIZE_LIMIT:
         raise SpecInputError('SPEC exceeds size limit')
     validate_macros(macros)
@@ -182,9 +210,14 @@ def _parse(spec, macros, local_sources=()):
         (inputs / 'package.spec').write_bytes(spec)
         for provenance, data in local_sources:
             (work / provenance['name']).write_bytes(data)
-        for index, (_, data) in enumerate(macros):
+        for index, (provenance, data) in enumerate(macros):
+            # RPM propagates the marker only when the SPEC inherits the bootstrap
+            # stage. A real provider or a replacement %check supersedes it.
+            if target is not None and Path(provenance.get('path', '')).name.startswith('macros.aaa-'):
+                data = re.sub(rb'(?m)^(%buildsystem_\w+_check\([^\n)]*\)[ \t]+)%nil[ \t]*$',
+                              rb'\1: __lookout_unresolved_check__', data)
             (inputs / f'macros.{index:02}').write_bytes(data)
-        result, error = _run(inputs, work)
+        result, error = _run(inputs, work, target)
         if result and isinstance(result.get('context'), dict):
             context.update(result['context'])
         return (result.get('values') if result else None), error, context
@@ -199,8 +232,34 @@ def query(spec, macros=()):
             'version_error': None if valid else (error or 'native rpmspec could not establish VERSION')}
 
 
+def _target_check(target, value, context, spec, macros, local_sources):
+    if context['target'] != target or any('check_systems' in p for p, _ in macros):
+        value, error, _ = _parse(spec, macros, local_sources, target=target)
+        if not value:
+            return {'error': error}
+    return {'state': value['check_state'], 'excerpt': value['check_excerpt']}
+
+
+def _check_probes(spec, has_provider):
+    # Keep the body, guards and options intact. RPM decides which lines apply.
+    headers = re.finditer(rb'(?m)^%check(?=[ \t\r\n]|$)[^\n]*', spec)
+    header = next(headers, None)
+    if has_provider and header and header.group().rstrip() == b'%check' and next(headers, None) is None:
+        end = header.start() + len(b'%check')
+        yield spec[:end] + b' -a' + spec[end:], {'line': spec.count(b'\n', 0, end) + 1}
+    # Only probe one unambiguous, literal opt-in. A name alone proves nothing.
+    switches = re.finditer(rb'(?m)^%(?:bcond[ \t]+(tests?|checks?|run_tests?)[ \t]+0|'
+                           rb'bcond_with[ \t]+(tests?|checks?|run_tests?))[ \t]*\r?$', spec)
+    switch = next(switches, None)
+    if switch and next(switches, None) is None:
+        name = switch[1] or switch[2]
+        yield (spec[:switch.start()] + b'%bcond ' + name + b' 1' + spec[switch.end():],
+               {'line': spec.count(b'\n', 0, switch.start()) + 1, 'option': name.decode()})
+
+
 def describe(spec, macros=(), *, local_sources=()):
-    value, error, context = _parse(spec, macros, local_sources)
+    base = [item for item in macros if 'check_systems' not in item[0]]
+    value, error, context = _parse(spec, base, local_sources, target='')
     metadata = None
     if value and value['name']:
         metadata = {name: value[name] or None for name in ('name', 'version', 'summary', 'license', 'url')}
@@ -208,6 +267,32 @@ def describe(spec, macros=(), *, local_sources=()):
         metadata['sources'] = value['sources']
         metadata['go_module'] = value['go_module']
         metadata['buildsystem'] = value['buildsystem']
+        overlays = [item for item in macros if value['buildsystem'] in item[0].get('check_systems', ())]
+        if overlays:
+            macros = base + overlays
+            context = {**context, 'additional_macros': [p for p, _ in macros]}
+        else:
+            macros = base
+        for provenance, _ in reversed(macros):
+            if value['buildsystem'] in provenance.get('declares_checks', ()):
+                if not Path(provenance['path']).name.startswith('macros.aaa-'):
+                    metadata['check_provider'] = {k: provenance[k] for k in ('path', 'source', 'sha256')}
+                break
+        checks = metadata['target_checks'] = {}
+        riscv = checks['riscv64'] = _target_check('riscv64', value, context, spec, macros, local_sources)
+        if riscv.get('state') in ('absent', 'empty', 'comments'):
+            for amended, action in _check_probes(spec, bool(metadata.get('check_provider'))):
+                restored, probe_error, _ = _parse(amended, macros, local_sources, target='riscv64')
+                if (restored and restored['check_state'] == 'nonempty'
+                        and (restored['name'], restored['version'], restored['buildsystem'])
+                        == (value['name'], value['version'], value['buildsystem'])):
+                    riscv['disabled_by'] = action
+                    break
+                if probe_error:
+                    riscv['error'] = probe_error
+                    break
+            reference = _target_check('x86_64', value, context, spec, macros, local_sources)
+            checks['x86_64'] = {k: v for k, v in reference.items() if k != 'excerpt'}
     return {'metadata': metadata,
             'native_query': {'context': context, 'spec_sha256': hashlib.sha256(spec).hexdigest(), 'error': error},
             'metadata_error': None if metadata else (error or 'native rpmspec could not parse SPEC metadata')}

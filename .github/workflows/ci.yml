@@ -127,7 +127,7 @@ jobs:
           path: /tmp/tested-image.tar
           archive: false
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
   upload-coverage-python:
     needs: native
     # Code Quality is not available on every fork; native coverage artifacts remain mandatory.

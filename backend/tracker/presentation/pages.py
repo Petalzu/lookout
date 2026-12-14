@@ -1,4 +1,7 @@
 """Pages for reading documents; no collection or persistence."""
+import hashlib
+import json
+
 from tracker.monitors.issues import Issue
 from tracker.monitors.model import check_failed
 from tracker.presentation.activity import open_links
@@ -36,9 +39,9 @@ from tracker.presentation.values import (
     module,
     stamp,
     text,
-    version_parts,
+    version_value,
 )
-from tracker.presentation.version import version_annotations
+from tracker.presentation.version import labeled_annotations
 
 
 def collection_meta(collection):
@@ -65,11 +68,10 @@ def identity_cell(pkg, links, *, labels=True):
     source = module(pkg, 'source')
     if source and source['data'].get('buildsystem'):
         identity.append(buildsystem(source['data']['buildsystem'], links))
-    identity.extend(sorted(signals, key=lambda value: priority(value.appearance)))
     activity = module(pkg, 'activity')
     if labels and activity:
         identity.extend(open_links(pkg, activity))
-    return cell(identity)
+    return cell(identity, sorted(signals, key=lambda value: priority(value.appearance)))
 
 
 def check_failed_label(pkg, *, exclude_kind=None):
@@ -106,15 +108,16 @@ def listing(payload, query):
         pagination.append(Choice(label='Next', href=links.to(page=payload['page'] + 1)))
     meta = [] if focus else collection_meta(payload['collection'])
     notices = ['Test fixture — not live openRuyi data.'] if payload['collection']['mode'] == 'fixture' else []
-    return ListingDocument(title=title, navigation=navigation, controls=controls,
+    return ListingDocument(theme_revision=theme(payload.get('presentation', {}))['revision'], title=title, navigation=navigation, controls=controls,
         table=table, total=payload['total'], page=payload['page'],
         pages=payload['pages'], pagination=pagination, meta=meta,
-        data_status=data_status(payload['collection'], payload.get('monitor_coverage', {}), payload['monitors']),
+        data_status=data_status(payload['collection'], payload.get('monitor_coverage', {}), payload['monitors'],
+                                payload.get('failure_groups', [])),
         notices=notices)
 
 
 def _coverage_table(payload, focus, links, title):
-    filtered = any(c.dimension == 'check:' + focus['id']
+    filtered = any(c.dimension in ('check:' + focus['id'], 'failure:' + focus['id'])
                    for c in links.filters.conditions)
     reasons = {pkg['name']: check_diagnostics(pkg['monitors'][focus['id']]['check'])
                for pkg in payload['items']} if filtered else {}
@@ -146,7 +149,7 @@ def _results_table(payload, focus, links, title):
     columns = [Column(title='Package', role='identity')]
     for descriptor in descriptors:
         if not focus and descriptor['kind'] == 'version':
-            columns.extend([Column(title='Current'), Column(title='Candidate')])
+            columns.append(Column(title='Current → Candidate'))
             continue
         columns_for = presenter(descriptor).columns
         assert columns_for is not None
@@ -167,12 +170,11 @@ def _result_row(pkg, descriptors, aggregate, links):
         result = pkg['monitors'][descriptor['id']]
         column = len(cells)
         if aggregate and descriptor['kind'] == 'version':
-            current, candidate, annotations = version_parts(pkg, links=links)
-            cells.extend([cell(current), cell(candidate + annotations)])
+            cells.append(cell(version_value(pkg, links=links)))
             for related in sorted(pkg['monitors'].values(), key=lambda m: m['id'] == 'eol'):
                 preview = presenter({'kind': related['data']['kind']}).preview
                 if preview:
-                    notes.extend(RowNote(column=0, span=column + 2, values=line)
+                    notes.extend(RowNote(column=0, span=column + 1, values=line)
                                  for line in preview(pkg, related, links))
         else:
             cells_for = presenter(descriptor).cells
@@ -183,17 +185,51 @@ def _result_row(pkg, descriptors, aggregate, links):
     return Row(key=pkg['name'], cells=cells, notes=notes)
 
 
-def detail(pkg, collection=None):
+def detail_signals(pkg, sections):
+    anchors = {section.id for section in sections}
+    anchors.update(row.id for section in sections if section.table for row in section.table.rows)
+    signals = {}
+
+    def add(label, anchor, value=None):
+        if label not in signals:
+            signals[label] = value or text(caption(label), kind='tag', appearance=appearance(label))
+            signals[label].href = '#' + anchor if anchor in anchors else None
+
+    for result in pkg['monitors'].values():
+        data, owner = result['data'], result['id']
+        if data['kind'] == 'activity':
+            continue  # PRs and issues are repository activity, not maintenance findings.
+        for item in data.get('labels', []):
+            label = item['label']
+            add(label, owner, text(f"{caption(label)} {item['count']}", kind='tag',
+                appearance=appearance(label), tone='notice' if item['stale'] else 'normal'))
+        for label in result.get('dimensions', {}).get('maintenance', []):
+            if label == Issue.CHECK_FAILED:
+                continue
+            anchor = ('tests-disabled' if label == Issue.TESTS_DISABLED else
+                      'check-' + owner if label == Issue.UNTRACKED else owner)
+            add(label, anchor)
+
+    for label, annotation in labeled_annotations(pkg):
+        anchor = (annotation.href or '').removeprefix('#')
+        if label not in signals:
+            add(label, anchor, annotation)
+        elif signals[label].text == caption(label) or signals[label].text == annotation.text:
+            annotation.href = signals[label].href
+            signals[label] = annotation
+
+    failed = [m['id'] for m in pkg['monitors'].values() if check_failed(m['check'])]
+    if failed:
+        add(Issue.CHECK_FAILED, 'check-' + failed[0] if len(failed) == 1 else 'checks')
+    return sorted(signals.values(), key=lambda value: priority(value.appearance))
+
+
+def detail(pkg, collection=None, *, presentation=None):
     links = Links()
     source = module(pkg, 'source')
     data = source['data'] if source else {}
     meta = data.get('metadata') or {}
     identity = [buildsystem(data['buildsystem'], links)] if data.get('buildsystem') else []
-    signals = version_annotations(pkg) + check_failed_label(pkg, exclude_kind='version')
-    requirements = module(pkg, 'requires')
-    if requirements:
-        signals.extend(evidence_labels(requirements, links, counts=True))
-    identity.extend(sorted(signals, key=lambda value: priority(value.appearance)))
     shortcuts = [text('/' + data['source_path'], href=data.get('source_url'))] if data.get('source_path') else []
     if meta.get('url'):
         shortcuts.append(text(meta['url'], href=meta['url']))
@@ -206,10 +242,7 @@ def detail(pkg, collection=None):
         destination = sections if adapter.has_results else context
         rendered = adapter.sections(result, links)
         if kind == 'version':
-            current, candidate, annotations = version_parts(pkg)
-            fields = [field('Current', *current)]
-            if candidate or annotations:
-                fields.append(field('Candidate', *candidate, *annotations))
+            fields = [field('Current → Candidate', *version_value(pkg, include_issues=False))]
             if not rendered:
                 rendered = [Section(id=result['id'], title='')]
             rendered[0].placement = 'lead'
@@ -235,10 +268,12 @@ def detail(pkg, collection=None):
     context = []
     sections.append(Section(id='checks', title='Checks', collapsible=True, table=Table(label='Collection checks', columns=[
         Column(title='Monitor'), Column(title='Observation'), Column(title='Last checked')], rows=checks)))
-    return DetailDocument(title=pkg['name'], subtitle=meta.get('summary'), identity=identity,
+    return DetailDocument(theme_revision=theme(presentation or {})['revision'], title=pkg['name'], subtitle=meta.get('summary'), identity=identity, signals=detail_signals(pkg, sections),
                           links=shortcuts, context=context, sections=sections)
 
 
 def theme(presentation):
-    return {'appearances': {**palettes(), **{'buildsystem:' + key: colors
-            for key, value in presentation.get('buildsystems', {}).items() if (colors := tag_palette(value['background'])) is not None}}}
+    appearances = {**palettes(), **{'buildsystem:' + key: colors
+            for key, value in presentation.get('buildsystems', {}).items() if (colors := tag_palette(value['background'])) is not None}}
+    revision = hashlib.sha256(json.dumps(appearances, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return {'appearances': appearances, 'revision': revision}

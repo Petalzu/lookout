@@ -26,63 +26,84 @@ Adapters register in `monitors/registry.py`. Readers use the saved catalog. Pack
 initializers do not run collection or registration. `scripts/check-architecture.py` and
 Import Linter enforce import boundaries. `scripts/api-types.py --check` checks generated
 types against OpenAPI. [Porting](monitor-porting.md) describes extension contracts.
-[Configuration](../config/README.md) explains editing and promotion.
 
 ## Persistence and publication
 
-Collectors fetch outside the writer lock, then merge onto the latest snapshot.
-`state.merge` rejects fields outside a phase's ownership. A complete Git tree of regular
-`SPECS/*/*.spec` files defines the package catalog. It includes packages whose SPEC
-parsing failed and packages absent from OBS. If a refresh fails, Lookout retains the
-confirmed catalog. OBS inventories describe build objects. They cannot add or remove
-source packages. OBS status and history share an identity but not ownership:
+### Write ownership
+
+Collectors fetch outside the writer lock. Under the lock, they merge onto the
+latest snapshot. `state.merge` rejects fields outside the phase's ownership.
+
+The confirmed Git tree of regular `SPECS/*/*.spec` files owns the package catalog.
+It includes failed parses and packages absent from OBS. OBS supplies build objects,
+not source-package membership. These phases own separate fields, even when they
+share a record:
 
 | Phase | Writes |
 |---|---|
 | `builds` | Project-wide `_result` status, errors and poll timestamps |
 | `obs` | Inventory, source identity and successful-build history |
+| `github` | `github_items`, `github_links` and repository checkpoints, independent of version-monitor invalidation |
 
-On a SPEC parse failure, Lookout retains the last successful metadata, revision and
-observation time. It records the error and attempt time. Invalid shared macros reject
-the whole batch.
+`state.BUILD_FIELDS` prevents slow history responses from overwriting newer status.
+A target repository or architecture change invalidates that scope's evidence and
+pending responses.
 
-If Git fetch fails, Lookout can retry parsing the confirmed local revision. This does
-not advance the remote observation time or clear the fetch error. Source check failures
-make readiness degraded, but do not fail the HTTP liveness probe.
+### SQLite transactions
 
-`state.BUILD_FIELDS` prevents slow history responses from overwriting newer status. A
-change to the target repository or architecture invalidates old evidence and pending
-responses for that scope.
+SQLite stores observations as keyed rows. Each transaction writes changed rows,
+deletions and the snapshot header. Equal rows retain their revision. Storage
+compares payload digests with database rows, not mutable caller objects.
 
-SQLite stores source, track, SPEC, build and monitor observations as keyed rows.
-GitHub collection separately owns `github_items`, `github_links` and repository checkpoints.
-Its records do not use version-monitor invalidation.
-Transactions write changed rows, deletions and the snapshot header. Equal rows retain
-their storage revision without JSON re-encoding. Storage rejects incremental commits unless their base database revision and heartbeat still match. `state.read_cached` captures header, clock and row revisions in one transaction,
-then decodes changed JSON outside the lock. Borrowed unchanged data is read-only.
+Every commit to an existing database must match the base storage revision and
+heartbeat. Heartbeat writes use the same compare-and-swap check. A commit without
+a base can only initialize a database. Imports get a new storage identity even
+when content is unchanged.
 
-A complete successful OBS poll with identical facts updates `snapshot_clock`, not
-content generation or all build records. Partial or failed polls cannot update
-timestamps for missing observations this way. Independent phase merges preserve the
-latest clock. Imports get a new storage identity, even when their content is unchanged.
+OBS coverage uses the inventory and targets at commit time. A package added during
+a poll stays unknown until observed. Missing results keep their last successful
+timestamps. Partial coverage keeps the normal poll interval. No usable status triggers backoff. Only a complete, unchanged poll updates `snapshot_clock`
+instead of the build rows. Other phases preserve that clock.
 
-Storage `user_version` is independent of public snapshot `schema`. Writers require the
-current format. The migration tool backs up the database, migrates it in a transaction
-and compares observations. It rejects unknown formats. Compatible image upgrades retain data and evidence. Operational commands and rollback limits are in
-[Deployment](deployment.md#image-upgrades).
+`state.read_cached` reads the header, clock and row revisions in one transaction.
+It decodes changed JSON after the transaction. Reused nested data is read-only.
+API connections cannot write.
 
-Writes use rollback journals and `synchronous=FULL`. API connections are read-only.
-Startup recovery holds the writer lock while SQLite recovers a hot journal. It never
-removes journals or replaces corrupt data. Standalone preflight does not write an
-existing database.
+### Failure and recovery
+
+A failed refresh retains the confirmed catalog. A failed SPEC parse retains the
+last successful metadata, revision and observation time, with a new error and
+attempt time. Invalid shared macros reject the whole batch.
+
+SPEC invalidation compares Git trees, including merge resolutions. Reads use a
+pinned commit. Changelogs are display history, not cache keys. Cached metadata
+requires matching SPEC bytes, macro and auxiliary inputs, and resolver version.
+Installed RPM versions, system macros and parser code identify the runtime.
+A changed selector or runtime identity requires a full SPEC pass.
+
+After a Git fetch failure, Lookout can parse the confirmed local revision again.
+This does not advance the remote observation time or clear the fetch error.
+Source failures degrade readiness but do not fail HTTP liveness.
+
+Writes use rollback journals and `synchronous=FULL`. Startup recovery holds the
+writer lock while SQLite recovers a hot journal. It never removes journals or
+replaces corrupt data. Standalone preflight does not write an existing database.
+
+Storage `user_version` and public snapshot `schema` are separate. Writers require
+the current storage format. Migration backs up the database, changes it in one
+transaction and compares observations. Unknown formats are rejected. Compatible
+image upgrades retain data and evidence. See [Deployment](deployment.md#image-upgrades)
+for upgrade and rollback procedures.
 
 ### Prepared reads
 
-A background task checks storage once per second. It rebuilds the projection and index
-when data changes, a freshness deadline expires or the clock moves backward. Fresh
-clock-only updates reuse unchanged facets and monitor search text. Changed build
-timestamps remain searchable. The task prepares status aggregates once per publication.
-Refresh-failure notices remain live. Publication atomically replaces the model while existing readers retain the previous model.
+A background task checks storage once per second. It rebuilds the projection and
+index when data changes, a freshness deadline expires or the clock moves backward.
+Fresh clock-only updates reuse unchanged facets and monitor search text. Changed
+build timestamps remain searchable.
+
+The task prepares status aggregates once per publication. It replaces the model
+atomically. Existing requests keep their model. Refresh-failure notices remain live.
 
 Readiness fails until the background task publishes the first model. If a refresh fails or is overdue,
 Lookout retains the last model, shows a notice and reports degraded readiness. Liveness
@@ -97,17 +118,29 @@ full-list and batch limits bound response work. Request and response models gene
 ### Queries
 
 `readmodel/query.py` evaluates indexed package sets within the search scope.
-Each package counts once. Pagination follows selection.
+TestsDisabled identifies a packaging action that removes riscv64 check commands. For one plain `%check` header and a known provider, RPM parses a second
+copy with `%check -a` on that line. If this restores commands to an absent,
+empty or comment-only stage, the detail records the original line. A single literal opt-in test switch can
+also establish the cause if enabling it restores commands for the same package,
+version and BuildSystem. Neither an
+empty default nor a difference from x86_64 proves that packaging disabled tests.
+This compares expanded scripts, not test execution or maintainer intent.
+For macros shipped outside the SPEC tree, `monitors/source/macrosets/<package>/<git-tree>/`
+holds the reviewed provider files and their upstream revision. A changed provider
+tree cannot reuse those files. Other SPEC metadata does not use these overlays. In the package detail API,
+`source.data.check_provider` identifies the file that supplies the default,
+its digest and its source. It does not claim that the SPEC used the default.
+
+Finding filters count distinct matching package IDs before pagination. Two advisories
+on one package count as one package.
 
 An empty query returns all packages. Each selected value is a positive predicate:
-values within a facet form a union; different facets intersect. Removing the last
-value removes that facet. Counts apply the search text and every other facet;
-prefix/suffix intersections compute these scopes once per request.
+values within a facet form a union. Different facets intersect. Removing the last
+value removes that facet. Counts apply the search text and every other facet.
+Prefix/suffix intersections compute these scopes once per request.
 
-Maintenance filters select observed findings. Collection checks are independent:
-a failed refresh can coexist with retained findings, and an empty finding list
-does not prove a successful check. Data status links to each monitor's coverage,
-including failed, unsupported, pending and stale observations.
+Finding filters can include retained findings from a failed refresh.
+Data status shows failed, unsupported, pending and stale checks.
 
 Selected filters remain visible and removable even when their counts reach zero.
 Menu selections also appear above the table. The website's `/api` page defines the
@@ -147,7 +180,8 @@ The process-local HTML cache uses document content, URL and cookies as its key.
 It stores at most 64 pages and 8 MiB of body/key/header bytes. Errors cannot reuse cached success.
 Restarting clears the cache. Changed application assets require full navigation.
 The browser disables response scripts and dynamic evaluation.
-Activity pages read counts and cursor pages from one snapshot, initially showing 20 records per kind.
+Each activity response reads one snapshot and defaults to 20 records per kind.
+Cursors bind subsequent pages to that history revision.
 Loading more pauses replacement until navigation resumes. Provider bodies and diffs are never rendered as HTML.
 
 ## Observation identity and time
@@ -157,19 +191,23 @@ across a pass. Historical `last_known_relation` is evidence, not permission to r
 upgrade checks. Upgrade-only adapters need a confirmed comparable newer release.
 Current-version security checks do not.
 
-The runner schedules and stores checks. Adapters define inputs and interpretation.
-Query identity excludes file paths and image revisions, so unrelated catalog changes preserve evidence. Changed fingerprints queue work. Unchanged inputs wait for their refresh
-interval. The refresh policy limits failure retries and HTTP cache age. A heartbeat does not write unchanged observations or settings. It can still
-publish changes to input eligibility or catalog information.
+The adapter defines which inputs identify its query. A changed input fingerprint
+queues work. Unrelated catalog changes do not. The refresh policy bounds retries
+and HTTP cache age.
+A heartbeat writes only changed observations, eligibility, settings or catalog data.
 
-A failed replacement retains one `last_result`, not a history chain. Only evidence for
-the same query can reappear. Incompatible interpretations remain stale. A completed
-result, including empty success, replaces the saved result. Combined release scopes
-reuse each exact release independently. Revision-sensitive checks cannot use this reuse
-path. The [adapter contract](monitor-porting.md#module-contract) defines scope.
+On failure, only dated evidence for the same query can reappear. The runner keeps
+one `last_result`. An older interpretation stays stale. A valid,
+complete query with no matches replaces earlier findings. If the primary query
+succeeds but enrichment fails, its new findings remain visible. Combined checks
+apply retention [per release scope](monitor-porting.md#module-contract).
 
 | Field | Meaning |
 |---|---|
+| `subject` | Package and release under observation |
+| `inputs` | Provider identity and settings for the query |
+| `query_fingerprint` | Hash of provider, projected query subject and resolved inputs. Excludes the adapter implementation version |
+| `fingerprint` | Input fingerprint. Includes the query and adapter implementation version |
 | `attempted_at` | Last attempt, including failure |
 | `checked_at` | Oldest HTTP input time, or execution time without HTTP. Cached bytes retain their age. |
 | Scope `checked_at` | Last successful check for that scope. A combined result uses the latest successful scope time |
@@ -188,12 +226,57 @@ revise evidence, not advisory identity. Identical error messages do not establis
 | Upstream EOL | Distribution support commitment |
 | Same-project SPDX difference | Legal assessment or a comparison with RPM's aggregate License |
 
-Security merges advisory aliases. Failed enrichment preserves base advisories, not
-invented KEV/EPSS values. Missing comparable license metadata is unsupported, not
+Security merges advisory aliases. Missing comparable license metadata is unsupported, not
 unchanged. ABI comparison is absent. Reviewed CPE part/vendor/product mappings query
 NVD's CVE API with the current source version. NVD matches version ranges. Git archive
 tags come only from confined Source0 evidence consistent with RPM Version. Floating
 branches and unresolved versions do not become release identities. Lookout spaces NVD requests 6.5 seconds apart per host. Failure retries back off from 15 minutes to one hour.
+
+## GitHub collection
+
+GitHub activity has its own identity and checkpoint. Package version changes do
+not invalidate issues or pull requests. SQLite retains both open and closed items.
+
+### Polls and checkpoints
+
+Incremental polls use `updated_at`, a two-minute overlap and ETags. They reuse
+unchanged records and PR paths. Weekly reconciliation detects missing records and
+rechecks open PR revisions. Each list page processes issues before PRs. Matching
+uses changed paths first, then bounded package-name searches in text.
+
+A batch starts at most `request_budget` requests within 120 seconds. Requests run
+serially, at least one second apart. Anonymous batches start at most every ten
+minutes and use at most 60 requests. Quota headers can stop a batch sooner.
+The client reserves 50 authenticated or two anonymous requests for other consumers.
+
+A completed anonymous poll with no changes adds one interval to the next delay.
+Changes reset it. Errors and unfinished batches do not count as empty polls.
+Authenticated polls use the configured fixed interval. The freshness deadline
+grows with the idle delay.
+
+The next due time, list page and PR file-page progress survive restarts. File lists
+are published only after checking that the base and head revisions still match.
+GitHub returns at most 3,000 files per PR. Incomplete lists remain explicit, not
+empty matches.
+
+### Authentication and backoff
+
+The activity collector and host updater retain authentication cooldowns across
+restarts. HTTP 401 or an explicit token permission failure retries the public
+endpoint once without credentials, then pauses token use for one hour.
+
+The next heartbeat after that hour probes authentication. The probe preserves the
+anonymous delay, quota wait and cursor. Only a successful authenticated request
+resumes authenticated work immediately. Rate limits and network failures do not
+trigger anonymous retries. Provider cooldowns take precedence over the schedule.
+
+### Activity reads
+
+`/api/v2/packages/NAME/activity?kind=pr` (or `issue`) returns records newest-updated
+first. The default page has 20 records, with `per_page` capped at 50. `next_cursor`
+identifies the next page and binds the package, record kind and history revision.
+Treat it as opaque. Changed history returns HTTP 409: restart without the cursor.
+Unrelated collection heartbeats do not invalidate cursors. Invalid cursors return 422.
 
 ## Native and network boundaries
 
@@ -224,6 +307,19 @@ Caller-injected clients remain caller-owned. The operator proxy applies only to 
 HTTP. Browser CSP permits same-origin styles and list-page scripts, not inline or
 external scripts. Other pages disable scripts. BuildSystem CSS is same-origin and
 conditionally revalidated.
+
+### Query and export boundaries
+
+Target IDs must be nonempty strings. Their `build:` facet names allow at most
+100 characters and cannot contain `=`. Facet values can contain `=`.
+
+JSON export streams packages in index order from one prepared snapshot. It does
+not construct a second full response model in memory. A serialization or transport
+failure terminates the download. Consumers must reject incomplete JSON. Export is
+not a database backup.
+
+List `total` and `counts.all` report the [selected package count](#queries).
+Other entries in `counts` exclude the current view selection.
 
 ## Upstream commit batches
 

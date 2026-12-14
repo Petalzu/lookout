@@ -1,4 +1,5 @@
 """Read-only REST. HTTP processes never import or invoke the collector."""
+import json
 import os
 import threading
 from contextlib import asynccontextmanager
@@ -6,11 +7,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal, get_origin
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from tracker import state
+from tracker import build_identity, state
 from tracker.monitors.commits.model import CommitStatus, StrictManifest
 from tracker.monitors.model import RawFinding
 from tracker.monitors.requires.model import RequirementAssessment
@@ -167,7 +169,23 @@ class SourceSummary(BaseModel):
     buildsystem_status: Literal['declared', 'not_declared', 'unknown']
 
 
+class TestsDisabledEvidence(BaseModel):
+    option: str | None = None
+    line: int = Field(ge=1)
+    reason: Literal['absent', 'empty', 'comments']
+    excerpt: str | None
+    x86_64: Literal['absent', 'empty', 'comments', 'nonempty', 'unresolved'] | None
+
+
+class CheckProvider(BaseModel):
+    path: str
+    source: str
+    sha256: str
+
+
 class SourceObservation(SourceSummary, Spec):
+    check_provider: CheckProvider | None = None
+    tests_disabled: TestsDisabledEvidence | None = None
     revision: str | None
     obs: dict
 
@@ -407,6 +425,7 @@ class MonitoredDetail(MonitoredObservation):
 
 
 class MonitoredList(BaseModel):
+    pagination_version: str = Field(description='Version of this ordered result. Send it unchanged on subsequent pages.')
     items: list[MonitoredPackage | MonitoredObservation]
     monitors: list[MonitorDescription]
     total: int
@@ -415,7 +434,7 @@ class MonitoredList(BaseModel):
     pages: int
     filters: FilterQuery
     query_node_limit: int = MAX_QUERY_NODES
-    counts: dict[str, int]
+    counts: dict[str, int] = Field(description='View alternative counts; all aliases the selected result total.')
     targets: list[Target]
     collection: Collection
     presentation: Presentation
@@ -464,6 +483,8 @@ class ListingQuery(BaseModel):
                 raise ValueError('Use repeated select=FACET=VALUE parameters')
             if name in arrays:
                 values.setdefault(name, []).append(value)
+            elif name in values:
+                raise ValueError('A scalar query parameter must not be repeated')
             else:
                 values[name] = value
         parsed = cls.model_validate(values)
@@ -482,6 +503,8 @@ class MonitorSelection(BaseModel):
 
 
 class PackageQuery(ListingQuery, MonitorSelection):
+    pagination_version: str | None = Field(None, pattern=r'^[0-9a-f]{64}$',
+        description='Version from the first page. If the ordered result changed, the server returns 409.')
     search: Literal['name', 'observations'] = Field('name',
         description='Case-insensitive substring search. observations searches values in the focused monitor, or all monitors when unfocused; package names always match.')
     detail: Literal['summary', 'full'] = Field('summary',
@@ -524,7 +547,8 @@ def query_schema(model):
         'description': f'Repeat select=FACET=VALUE. Values in one facet are OR; facets are AND. '
             f'Omitted facets are unrestricted. Empty values are invalid. Maximum {MAX_QUERY_NODES} selections, including repeats. '
             'Counts apply every other facet and the search text. Example: select=maintenance=Advisory&select=build:rva23=failed.'})
-    return {'parameters': parameters, 'responses': {422: {'description': 'Invalid query'}}}
+    return {'parameters': parameters, 'responses': {
+        422: {'description': 'Invalid query, including repeated scalar parameters.'}}}
 
 
 def selected_monitors(requested, catalog):
@@ -555,7 +579,8 @@ def create_app(db=None):
             cache.stop()
             worker.join(timeout=15)
 
-    app = FastAPI(title='openRuyi Lookout', version='0.1.0', docs_url=None, redoc_url=None,
+    identity = build_identity.read(Path(__file__).resolve().parents[1])
+    app = FastAPI(title='openRuyi Lookout', version=identity.version, docs_url=None, redoc_url=None,
                   lifespan=lifespan,
                   description='Read-only collected facts. succeeded is not a release or revision verification claim.')
     app.state.projection = cache
@@ -570,16 +595,17 @@ def create_app(db=None):
         return {'status': 'ok'}
     @app.get('/readyz')
     def ready():
-        snap, index, collection = data()
-        return {'status': 'degraded' if collection['errors'] else 'ready', 'packages': len(index.rows),
-                'generation': snap['generation'], 'last_attempt': snap['last_attempt'],
-                'projection_notice': collection.get('projection_notice')}
+        try:
+            return cache.read_readiness()
+        except ValueError:
+            raise HTTPException(503, 'No prepared snapshot yet') from None
+
     def find_package(name, index):
         found = index.by_name.get(name)
         if found is None:
             raise HTTPException(404, 'Package not found')
         return found
-    def select_monitored(filters, *, document=False, search='name'):
+    def select_monitored(filters, *, document=False, search='name', pagination_scope=None):
         snap, index, collection = data()
         catalog = [module.describe() for module in monitor_views.registry(snap)]
         if filters.monitor and filters.monitor not in {m['id'] for m in catalog}:
@@ -593,11 +619,13 @@ def create_app(db=None):
             result = index.select(query=filters.q, monitor=monitor, filters=filters.filters,
                 page=filters.page, per_page=filters.per_page,
                 search=search,
+                pagination_scope=(snap['generation'], pagination_scope) if pagination_scope is not None else None,
                 findings_only=bool(focused and focused['kind'] in ('evidence', 'requires', 'commits') and section == 'results'))
         except ValueError as error:
             raise HTTPException(422, str(error)) from None
         if document:
             result['monitor_coverage'] = index.monitor_coverage()
+            result['failure_groups'] = index.failure_groups()
             result['query'] = filters.model_copy(update={'section': section, 'page': result['page']}).model_dump(exclude_defaults=True)
             result['query']['filters'] = filters.filters.model_dump()
         return {**result,
@@ -605,12 +633,17 @@ def create_app(db=None):
                 'monitors': catalog, 'targets': snap.get('targets', []), 'collection': collection,
                 'presentation': snap.get('presentation', {})}
 
-    @app.get('/api/v2/packages', response_model=MonitoredList, openapi_extra=query_schema(PackageQuery))
+    @app.get('/api/v2/packages', response_model=MonitoredList, openapi_extra=query_schema(PackageQuery),
+             responses={409: {'description': 'Pagination version no longer matches. Restart at page 1.'}})
     def monitor_packages(filters: Annotated[PackageQuery, Depends(package_parameters)]):
         if filters.detail == 'full' and filters.per_page > FULL_PAGE_LIMIT:
             raise HTTPException(422, f'Full observations require per_page <= {FULL_PAGE_LIMIT}')
-        result = select_monitored(filters, search=filters.search)
+        scope = filters.model_dump(mode='json', exclude={'page', 'pagination_version', 'include'})
+        scope['include'] = sorted(set(filters.include))
+        result = select_monitored(filters, search=filters.search, pagination_scope=scope)
         included = selected_monitors(filters.include, result['monitors'])
+        if filters.pagination_version is not None and filters.pagination_version != result['pagination_version']:
+            raise HTTPException(409, 'Package pagination version changed. Restart at page 1.')
         return {**result, 'items': [package_response(row, included,
             full=filters.detail == 'full', focus=filters.monitor) for row in result['items']]}
 
@@ -639,13 +672,13 @@ def create_app(db=None):
     @app.get('/api/ui/packages/{name}', response_model=DetailDocument)
     def package_document(name: str):
         snap, index, collection = data()
-        document = presentation_pages.detail(find_package(name, index), collection)
+        document = presentation_pages.detail(find_package(name, index), collection, presentation=snap.get('presentation', {}))
         for kind in ('pr', 'issue'):
             history = activity.page(snap, name, kind)
             if history['total']:
                 document.sections.insert(len(document.sections) - 1, activity_presentation.section(name, kind, history))
         document.data_status = presentation_pages.data_status(collection, index.monitor_coverage(),
-            [module.describe() for module in monitor_views.registry(snap)])
+            [module.describe() for module in monitor_views.registry(snap)], index.failure_groups())
         return document
 
     def activity_history(name, kind, cursor, per_page):
@@ -653,6 +686,8 @@ def create_app(db=None):
         find_package(name, index)
         try:
             return activity.page(snap, name, kind, cursor, per_page)
+        except activity.ActivityChanged as error:
+            raise HTTPException(409, str(error)) from None
         except ValueError as error:
             raise HTTPException(422, str(error)) from None
 
@@ -663,7 +698,13 @@ def create_app(db=None):
 
     @app.get('/api/ui/packages/{name}/activity', response_model=Section)
     def activity_document(name: str, kind: Literal['pr', 'issue'], cursor: str | None = None):
-        return activity_presentation.section(name, kind, activity_history(name, kind, cursor, 20))
+        try:
+            history = activity_history(name, kind, cursor, 20)
+        except HTTPException as error:
+            if error.status_code != 409:
+                raise
+            return activity_presentation.restart(name, kind)
+        return activity_presentation.section(name, kind, history)
 
     def commits_history(name, cursor, status, rule, per_page=20):
         snap, index, _ = data()
@@ -703,6 +744,10 @@ def create_app(db=None):
     def targets():
         snap, _, _ = data()
         return snap.get('targets', [])
+    @app.get('/api/v2/version', response_model=build_identity.BuildIdentity)
+    def version():
+        return identity
+
     @app.get('/api/v2/status')
     def status():
         try:
@@ -710,10 +755,31 @@ def create_app(db=None):
         except ValueError:
             raise HTTPException(503, 'No prepared snapshot yet') from None
     @app.get('/api/v2/export', response_model=MonitorExport)
-    def export(response: Response):
+    def export():
         snap, index, collection = data()
-        response.headers['Content-Disposition'] = 'attachment; filename="openruyi-packages.json"'
-        return {'schema': 2, 'collection': collection, 'targets': snap.get('targets', []), 'packages': index.rows}
+        header = MonitorExport.model_validate({'schema': 2, 'collection': collection,
+                                               'targets': snap.get('targets', []), 'packages': []})
+        prefix = json.dumps(header.model_dump(mode='json', by_alias=True, exclude={'packages'}),
+                            separators=(',', ':'))[:-1] + ',"packages":['
+
+        def chunks():
+            yield prefix.encode()
+            buffer = bytearray()
+            for number, row in enumerate(index.rows):
+                encoded = MonitoredObservation.model_validate(row).model_dump_json().encode()
+                if number:
+                    buffer.extend(b',')
+                buffer.extend(encoded)
+                if len(buffer) >= 64 * 1024:
+                    yield bytes(buffer)
+                    buffer.clear()
+            buffer.extend(b']}')
+            yield bytes(buffer)
+
+        # Hold one prepared index throughout the stream. A failed serialization
+        # terminates the download; it must never become a valid partial export.
+        return StreamingResponse(chunks(), media_type='application/json', headers={
+            'Content-Disposition': 'attachment; filename="openruyi-packages.json"'})
     @app.middleware('http')
     async def headers(request, call_next):
         response = await call_next(request)

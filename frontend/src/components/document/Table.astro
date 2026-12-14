@@ -2,8 +2,9 @@
 import {noteRows, type Table} from '../../lib/document';
 import Values from './Values.astro';
 import NavigationMenu from './NavigationMenu.astro';
-interface Props {table: Table}
-const {table} = Astro.props;
+import {packageRow} from '../../lib/listing-return';
+interface Props {table: Table; listingQuery?: string}
+const {table, listingQuery} = Astro.props;
 const columnIDs = table.columns.map((_, index) => `column-${encodeURIComponent(table.label)}-${index}`);
 const wide = table.columns.some(column => column.role === 'status');
 const statusMatrix = table.columns[0]?.role === 'identity' && table.columns.length > 1
@@ -19,20 +20,20 @@ const statusMatrix = table.columns[0]?.role === 'identity' && table.columns.leng
         : column.title}
     </th>)}</tr></thead>
     {table.rows.map((row, rowIndex) => <tbody>
-    <tr data-key={row.key} id={row.id || undefined}>
+    <tr data-key={row.key} id={listingQuery === undefined ? row.id || undefined : packageRow(row.key)}>
       {row.cells.map((cell, index) => {
         const Tag = index === 0 ? 'th' : 'td';
         return <Tag scope={index === 0 ? 'row' : undefined}
           id={index === 0 ? `row-${encodeURIComponent(table.label)}-${rowIndex}` : undefined}
           class={`column-${table.columns[index].role}`}>
-          {cell.lines.length ? cell.lines.map(line => <div class="value-line"><Values values={line}/></div>) : <span class="tone-muted">—</span>}
+          {cell.lines.length ? cell.lines.map(line => <div class="value-line"><Values values={line} listingQuery={listingQuery}/></div>) : <span class="tone-muted">—</span>}
         </Tag>;
       })}
     </tr>
     {noteRows(row.notes, table.columns.length).map(notes => <tr class="row-note">
       {notes.map(note => <td colspan={note.span} aria-hidden={note.values.length ? undefined : 'true'}
         headers={note.values.length ? `row-${encodeURIComponent(table.label)}-${rowIndex} ${columnIDs.slice(note.column, note.column + note.span).join(' ')}` : undefined}>
-        {note.values.length > 0 && <div class="value-line"><Values values={note.values}/></div>}
+        {note.values.length > 0 && <div class="value-line"><Values values={note.values} listingQuery={listingQuery}/></div>}
       </td>)}
     </tr>)}
     </tbody>)}

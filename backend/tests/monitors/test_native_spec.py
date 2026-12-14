@@ -393,3 +393,72 @@ def test_buildsystem_is_expanded_main_preamble(declaration, tail, expected):
     result = native_spec.describe(spec, macros=[(provenance, macro)])
     assert result['metadata_error'] is None
     assert result['metadata']['buildsystem'] == expected
+
+
+@pytest.mark.parametrize(('section', 'reason'), [
+    ('', 'absent'), ('%check\n\n', 'empty'), ('%check\n  # first\n# second\n', 'comments'),
+    ('%check\n%ifnarch riscv64\necho test\n%endif\n', 'empty'), ('%check\n:\n', 'nonempty'),
+])
+def test_describe_target_checks(section, reason):
+    spec = b'Name: sample\nVersion: 1\nRelease: 1\nSummary: Fixture\nLicense: MIT\n%description\nFixture\n'
+    checks = native_spec.describe(spec + section.encode())['metadata']['target_checks']
+    assert checks['riscv64']['state'] == reason
+    assert bool(checks['riscv64']['excerpt']) == (reason == 'comments')
+    if 'ifnarch' in section:
+        assert checks['x86_64'] == {'state': 'nonempty'}
+    else:
+        assert ('x86_64' in checks) == (reason != 'nonempty')
+
+
+@pytest.mark.parametrize(('section', 'state'), [
+    ('', 'nonempty'), ('%check\n# overridden\n', 'comments'),
+    ('%check -a\n# appended\n', 'nonempty'), ('%check -p\n# prepended\n', 'nonempty'),
+])
+def test_target_check_observes_generated_buildsystem_script(section, state):
+    macros = (b'%buildsystem_fixture_conf() %nil\n%buildsystem_fixture_build() %nil\n'
+              b'%buildsystem_fixture_install() %nil\n%buildsystem_fixture_check() echo inherited\n')
+    spec = (b'Name: sample\nVersion: 1\nRelease: 1\nSummary: Fixture\nLicense: MIT\n'
+            b'Source0: fixture.tar.gz\nBuildSystem: fixture\n%description\nFixture\n')
+    result = native_spec.describe(spec + section.encode(), macros=[(
+        {'path': 'fixture/macros', 'sha256': hashlib.sha256(macros).hexdigest()}, macros)])
+    assert result['metadata']['target_checks']['riscv64']['state'] == state, result
+
+
+@pytest.mark.parametrize(('implementation', 'section', 'state'), [
+    (None, '', 'unresolved'), (None, '%check\n# explicitly disabled\n', 'comments'),
+    (None, '%check -a\necho additional\n', 'nonempty'),
+    (b'%nil', '', 'empty'), (b'%nil', '%check\n# no commands\n', 'comments'),
+    (b'echo tested', '', 'nonempty'), (b'echo tested', '%check\n# disabled\n', 'comments'),
+    (b'echo tested', '%check\n%ifnarch riscv64\necho tested\n%endif\n', 'empty'),
+])
+def test_target_check_requires_final_provider(implementation, section, state):
+    def macro(path, data):
+        return {'path': path, 'sha256': hashlib.sha256(data).hexdigest()}, data
+    macros = [macro('macros.aaa-buildsystem.fixture',
+                    b'%buildsystem_fixture_conf() %nil\n%buildsystem_fixture_build() %nil\n'
+                    b'%buildsystem_fixture_install() %nil\n%buildsystem_fixture_check() %nil\n')]
+    if implementation:
+        origin, data = macro('macros.buildsystem.fixture', b'%buildsystem_fixture_check() ' + implementation + b'\n')
+        macros.append(({**origin, 'source': 'fixture', 'declares_checks': ['fixture']}, data))
+    spec = (b'Name: fixture\nVersion: 1\nRelease: 1\nSummary: fixture\nLicense: MIT\n'
+            b'Source0: fixture.tar.gz\nBuildSystem: fixture\n%description\nfixture\n' + section.encode())
+    checks = native_spec.describe(spec, macros)['metadata']['target_checks']
+    assert checks['riscv64']['state'] == state
+    disabled = implementation == b'echo tested' and section.startswith('%check\n')
+    assert ('disabled_by' in checks['riscv64']) is disabled
+    if disabled:
+        assert spec.splitlines()[checks['riscv64']['disabled_by']['line'] - 1] == b'%check'
+    if 'ifnarch' in section:
+        assert checks['x86_64']['state'] == 'nonempty'
+
+
+@pytest.mark.parametrize('declaration, guard, disabled', [
+    ('%bcond tests 0', '%if %{with tests}', True),
+    ('%bcond_with check', '%if %{with check}', True),
+    ('%bcond tests 0', '%ifnarch riscv64', False),
+])
+def test_opt_in_requires_restored_riscv_commands(declaration, guard, disabled):
+    spec = (f'{declaration}\nName: fixture\nVersion: 1\nRelease: 1\nSummary: fixture\n'
+            f'License: MIT\n%description\nfixture\n%check\n{guard}\necho tested\n%endif\n')
+    observed = native_spec.describe(spec.encode())['metadata']['target_checks']['riscv64']
+    assert observed.get('disabled_by') == ({'line': 1, 'option': declaration.split()[1]} if disabled else None)
