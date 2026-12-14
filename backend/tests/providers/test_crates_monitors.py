@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timezone
+from threading import Barrier
 import time
 
 import httpx
@@ -171,21 +172,37 @@ def test_cargo_slash_compatibility_keeps_invalid_input_and_budget_checks(declara
     assert result['status'] == 'unsupported' and result['findings'] == []
 
 
-def test_rate_limit_is_shared_between_workers_but_not_cache_hits():
-    starts = []
+def test_rate_limit_is_shared_between_workers_but_not_cache_hits(monkeypatch):
+    ready = Barrier(3, timeout=5)
+    clock = [100.0]
+    waits, requests = [], []
+
+    def advance(delay):
+        waits.append(delay)
+        clock[0] += delay
+
+    # Measure the shared pacing delay before dispatch. A transport callback
+    # can be descheduled after its worker has already acquired a slot.
+    monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(time, 'sleep', advance)
 
     def handler(request):
-        starts.append(time.monotonic())
+        requests.append(request.url.path)
         return httpx.Response(200, json={})
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         owner = IO(client=client)
-        def read(i): return owner.for_hosts({'crates.io'}).json('GET', f'https://crates.io/{i}', min_interval=0.025)
+
+        def read(i):
+            ready.wait()
+            return owner.for_hosts({'crates.io'}).json('GET', f'https://crates.io/{i}', min_interval=0.025)
+
         with ThreadPoolExecutor(max_workers=3) as pool:
             list(pool.map(read, range(3)))
-        read(0)
-        assert len(starts) == 3
-        assert all(b - a >= 0.020 for a, b in zip(starts, starts[1:]))
+        assert waits == pytest.approx([0.025, 0.025])
+        assert owner.for_hosts({'crates.io'}).json('GET', 'https://crates.io/0', min_interval=0.025) == {}
+        assert len(waits) == 2
+        assert sorted(requests) == ['/0', '/1', '/2']
 
 
 @pytest.mark.parametrize('status', [429, 503])

@@ -119,6 +119,22 @@ def commit_upstreams(db, fields, components, *, previous):
     return _commit_sections(db, 'upstreams', fields, components, previous)
 
 
+def commit_evidence(db, fields, components, *, previous):
+    """Replace the complete commits phase, including removal of retired components."""
+    if set(fields) != PHASE_FIELDS['commits']:
+        raise ValueError('snapshot phase field ownership violation')
+    if any(not owns_component('commits', key) for key in components):
+        raise ValueError('snapshot component ownership violation')
+    base, revision = previous
+    if revision is None:
+        return _commit_sections(db, 'commits', fields, components, previous)
+    retained = {key: value for key, value in base['components'].items() if not owns_component('commits', key)}
+    changes = {**fields, 'components': {**retained, **components}}
+    if all(base.get(key) == value for key, value in changes.items()):
+        return base
+    return _publish_sections(db, changes, previous)
+
+
 def _commit_sections(db, phase, fields, components, previous):
     base, revision = previous
     if revision is None:
@@ -126,6 +142,11 @@ def _commit_sections(db, phase, fields, components, previous):
         commit(db, result, previous=previous)
         return result
     changes = {**fields, 'components': {**base['components'], **components}} if components else fields
+    return _publish_sections(db, changes, previous)
+
+
+def _publish_sections(db, changes, previous):
+    base, _ = previous
     storage.commit_sections(db, changes, previous=previous)
     return {**base, **changes, 'generation': base['generation'] + 1}
 
@@ -254,6 +275,7 @@ PHASE_FIELDS = {
                            'dependency_environments', 'monitor_refresh')),
     'builds': frozenset(('builds',)),
     'github': frozenset(('github_items', 'github_links', 'github_repositories')),
+    'commits': frozenset(('commits_records', 'commits_scans', 'commits_evidence', 'commits_batches')),
 }
 
 # Status and history share a displayed build, but have independent writers and
@@ -268,8 +290,8 @@ BUILD_FIELDS = {
 
 
 def owns_component(phase, key):
-    if phase == 'github':
-        return key.startswith('github:')
+    if phase in ('github', 'commits'):
+        return key.startswith(phase + ':')
     if phase == 'obs':
         return key in ('targets', 'inventory', 'source_index') or key.startswith('build_history:')
     return key == {'upstreams': 'nvchecker', 'specs': 'spec_git', 'builds': 'builds'}.get(phase)

@@ -321,6 +321,13 @@ To resume the configured registry channel:
 systemctl --user start "$NAME-update.timer"
 ```
 
+### Commit evidence storage upgrade
+
+Storage format 4 adds the optional commits batch collections. For formats 0, 2
+and 3, stop the instance and follow the verified backup and migration procedure.
+To roll back to an older image, restore the verified pre-upgrade database backup.
+Use local storage and keep native isolation enabled. See [Commit evidence](commits.md).
+
 ### Backups and failures
 
 Repeat the backup and status commands from [installation verification](#4-check-the-service-and-take-the-first-backup)

@@ -320,3 +320,12 @@ not a database backup.
 
 List `total` and `counts.all` report the [selected package count](#queries).
 Other entries in `counts` exclude the current view selection.
+
+## Upstream commit batches
+
+The optional commits phase follows the independent batch-collector pattern, not
+the HTTP adapter runner. Its repository records, fixed-tip manifests, per-side
+evidence and package batches are phase-owned keyed rows in storage format 4.
+Readers join the saved batch with current source and version identities; they
+never run Git. See [Commit evidence](commits.md) for publication, retention,
+resource limits and conservative inclusion semantics.

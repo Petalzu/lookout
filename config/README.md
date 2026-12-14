@@ -282,3 +282,10 @@ polling, reconciliation and failure handling.
 Credentials never enter observations. Homepage counts show packages. Package
 badges count available open issues and open or draft pull requests. History also
 includes closed and merged records. See the site's `/api` page for activity queries.
+
+## Upstream commit evidence
+
+The optional independent `commits` batch monitor uses reviewed repository and
+package policies. See [Commit evidence](../docs/commits.md) for fixed source
+mappings, rule semantics, budgets, API queries, and interpretation limits.
+It is not an entry in the HTTP-adapter `[monitors].enabled` list.
