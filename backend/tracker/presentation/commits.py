@@ -1,8 +1,9 @@
 """Historical commit evidence displayed through the shared document primitives."""
 from urllib.parse import quote, urlencode
 
-from tracker.presentation.model import Cell, Entry, Section
-from tracker.presentation.values import field, stamp, text
+from tracker.presentation.model import Entry, Section
+from tracker.presentation.values import cell, check_value, field, stamp, text
+from tracker.readmodel.commits import PAGE_SIZE, page_cursor
 
 TITLES = {
     'original_reachable': 'Original commit in target history',
@@ -12,6 +13,8 @@ TITLES = {
     'unknown': 'Not determined',
 }
 REASONS = {
+    'window_start_missing': 'Discovery start is missing. Check the object ID and fetch depth.',
+    'window_start_unreachable': 'Discovery start is unreachable. Check branch history and fetch depth.',
     'no_candidate_release': 'No comparable newer release',
     'target_unresolved': 'Target source identity is not established',
     'pending': 'Analysis pending',
@@ -26,10 +29,8 @@ REASONS = {
 
 def cells(_pkg, result, _links):
     data = result['data']
-    return [Cell(lines=[[text(f"{data['selected']} / {data['total']} candidates")],
-                        [text({'ok': 'Checked', 'partial': 'Partial', 'error': 'Refresh failed'}.get(
-                            result['check']['status'], result['check']['status'].replace('_', ' ').title()),
-                            tone='notice' if result['check']['stale'] else 'muted')]])]
+    return [cell([text(f"{data['selected']} / {data['total']} candidates", href=data['history_url'])],
+                 [check_value(result['check'])])]
 
 
 def _check_fields(check):
@@ -37,7 +38,8 @@ def _check_fields(check):
                                       tone='notice' if check.get('stale') else 'muted')),
               field('Configuration', text('Configured' if check.get('configured') else 'Not configured'))]
     if check.get('error'):
-        fields.append(field('Refresh error', text(check['error'], kind='code', tone='notice')))
+        error = check['error']
+        fields.append(field('Refresh error', text(REASONS.get(error, error), kind='code', tone='notice')))
     fields.extend(field('Analysis failure', text(failure, kind='code', tone='notice'))
                   for failure in check.get('failures', []))
     if check.get('checked_at'):
@@ -62,11 +64,16 @@ def _manifest_fields(manifest):
     return fields
 
 
-def sections(result, _links):
-    data = result['data']
+def _link(url, **params):
+    query = urlencode({key: value for key, value in params.items() if value})
+    return url + '?' + query if query else url
+
+
+def _section(url, check, items, selected, total, coverage, cursor, status=None, rule=None):
     entries = []
-    for item in data['entries'][:20]:
-        fields = [field('Rule', text(', '.join(sorted({r['rule'] for r in item['reasons']}))))]
+    for item in items:
+        rules = sorted({reason['rule'] for reason in item['reasons']})
+        fields = [field('Rule', *[text(value, href=_link(url, status=status, rule=value)) for value in rules])]
         fields.extend(field('Matched ' + reason['field'], text(reason['fragment'], kind='code'))
                       for reason in item['reasons'][:8])
         if item.get('reasons_truncated') or len(item['reasons']) > 8:
@@ -81,7 +88,8 @@ def sections(result, _links):
             target = evidence.get('target')
             reason = evidence.get('reason')
             label = REASONS['no_candidate_release'] if reason == 'no_candidate_release' else TITLES[evidence['status']]
-            fields.append(field('Current' if side == 'current' else 'Candidate release', text(label)))
+            href = _link(url, status=evidence['status'], rule=rule) if reason != 'no_candidate_release' else None
+            fields.append(field('Current' if side == 'current' else 'Candidate release', text(label, href=href)))
             if reason and reason != 'no_candidate_release':
                 fields.append(field('Explanation', text(REASONS.get(reason, reason.replace('_', ' ')), tone='muted')))
             if target:
@@ -91,39 +99,48 @@ def sections(result, _links):
                 fields.append(field('Source identity', text(target['source_url'], href=target['source_url'])))
             if target and target.get('review_url'):
                 fields.append(field('Reviewed mapping', text(target['review_url'], href=target['review_url'])))
-            if evidence.get('matches'):
-                base = item['url'].rsplit('/commit/', 1)[0]
-                fields.append(field('Evidence commits',
-                    *[text(value, kind='code', href=base + '/commit/' + value) for value in evidence['matches']]))
+            for key, title in (('matches', 'Evidence commits'), ('reverts', 'Revert clues')):
+                if evidence.get(key):
+                    base = item['url'].rsplit('/', 1)[0]
+                    fields.append(field(title, *[text(value, kind='code', href=base + '/' + value)
+                                                 for value in evidence[key]]))
             if evidence.get('strict_manifest'):
                 fields.extend(_manifest_fields(evidence['strict_manifest']))
-            coverage = evidence.get('coverage', {})
-            if coverage.get('start'):
-                fields.append(field('Checked history', text(coverage['start'][:12] + ' … ' +
-                    (coverage.get('target') or '')[:12], kind='code')))
+            history = evidence.get('coverage', {})
+            if history.get('start'):
+                fields.append(field('Checked history', text(history['start'][:12] + ' … ' +
+                    (history.get('target') or '')[:12], kind='code')))
             if evidence.get('checked_at'):
                 fields.append(field('Observed', stamp(evidence['checked_at'])))
             if evidence.get('retained'):
-                fields.append(field('Refresh', text('Retained evidence; refresh failed', tone='notice')))
-            if evidence.get('reverts'):
-                fields.append(field('Revert clues', text(', '.join(evidence['reverts']), kind='code')))
+                message = evidence.get('error') or 'Refresh pending'
+                fields.append(field('Retained evidence', text(message, tone='notice')))
         entries.append(Entry(heading=[text(item['subject'], href=item['url'])],
                              metadata=[text(item['oid'][:12], kind='code'), stamp(item.get('committed_at'))], fields=fields))
-    return [Section(id='commits', title=f"Upstream commits · {data['selected']} / {data['total']}",
-                    fields=[*_check_fields(result['check']), field('Scope', text('Published candidate subset; not a functional fix assessment.')),
-                            field('Coverage', text('Complete declared window' if data.get('coverage', {}).get('complete')
-                                  else 'Partial or bounded evidence; inspect the fact API for exact ranges.', tone='muted'))],
-                    entries=entries, more=data.get('history_url') if len(data['entries']) > 20 else None)]
+    fields = _check_fields(check)
+    if status or rule:
+        filters = ' · '.join(value for value in (TITLES.get(status or ''), rule) if value)
+        fields.append(field('Filters', text(filters), text('Clear filters', href=url)))
+    complete = coverage.get('complete') and not coverage.get('truncated')
+    fields.append(field('Discovery', text('Complete declared window' if complete else 'Partial or bounded window')))
+    return Section(id='commits', title=f'Upstream commits · {selected} / {total}', fields=fields, entries=entries,
+                   notes=['Historical source evidence does not establish current behavior.'],
+                   more=_link(url, status=status, rule=rule, cursor=cursor) if cursor else None)
+
+
+def sections(result, _links):
+    data = result['data']
+    entries = data['entries']
+    cursor = page_cursor(data['batch_id'], PAGE_SIZE) if len(entries) > PAGE_SIZE else None
+    return [_section(data['history_url'], result['check'], entries[:PAGE_SIZE], data['selected'], data['total'],
+                     data['coverage'], cursor)]
 
 
 def history_section(name, page, *, status=None, rule=None):
-    rendered = sections({'check': page['check'], 'data': {'entries': page['items'], 'selected': len(page['items']),
-                                 'total': page['total'], 'coverage': page.get('coverage', {})}}, None)[0]
-    if page['next_cursor']:
-        params = {'cursor': page['next_cursor']}
-        if status:
-            params['status'] = status
-        if rule:
-            params['rule'] = rule
-        rendered.more = '/packages/' + quote(name, safe='') + '/commits?' + urlencode(params)
-    return rendered
+    url = '/packages/' + quote(name, safe='') + '/commits'
+    if page is None:
+        href = _link(url, status=status, rule=rule)
+        return Section(id='commits', title='Upstream commits',
+                       entries=[Entry(heading=[text('Commit page expired.'), text('Reload history', href=href)])])
+    return _section(url, page['check'], page['items'], len(page['items']), page['total'],
+                    page.get('coverage', {}), page['next_cursor'], status, rule)

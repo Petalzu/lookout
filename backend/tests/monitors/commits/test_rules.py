@@ -283,17 +283,6 @@ def test_parent_caps_stdout_and_kills_noisy_worker(monkeypatch, workers):
     _reaped(workers[0])
 
 
-def test_worker_failure_is_safe_and_reaped(monkeypatch, workers):
-    recorded = subprocess.Popen
-
-    def broken_worker(args, **kwargs):
-        return recorded([sys.executable, "-I", "-B", "-c", "raise SystemExit(2)"], **kwargs)
-
-    monkeypatch.setattr(subprocess, "Popen", broken_worker)
-    _error("worker_error", _commit("fix"), [Rule(id="One", keywords=["fix"])])
-    _reaped(workers[0])
-
-
 def test_legal_budget_upper_boundaries_and_missing_optional_commit_fields():
     rule = Rule(id="One", keywords=["fix"])
     assert match_rules({"subject": "fix"}, [rule], timeout_seconds=10, text_limit=1048576) == [
@@ -313,12 +302,15 @@ def test_duplicate_ids_and_container_type_are_invalid():
     _error("invalid_rule", _commit("fix"), (rule,))
 
 
-@pytest.mark.parametrize("stdout", ["not json", '{"matches":[{"rule":"injected"}]}', '{"error":"private details"}'])
-def test_malformed_worker_protocol_never_returns_untrusted_reasons(monkeypatch, workers, stdout):
+@pytest.mark.parametrize("script", [
+    "raise SystemExit(2)", "print('not json')", """print('{"matches":[{"rule":"injected"}]}')""",
+    """print('{"error":"private details"}')""",
+])
+def test_malformed_worker_protocol_never_returns_untrusted_reasons(monkeypatch, workers, script):
     recorded = subprocess.Popen
 
     def malformed_worker(args, **kwargs):
-        return recorded([sys.executable, "-I", "-B", "-c", f"print({stdout!r})"], **kwargs)
+        return recorded([sys.executable, "-I", "-B", "-c", script], **kwargs)
 
     monkeypatch.setattr(subprocess, "Popen", malformed_worker)
     _error("worker_error", _commit("fix"), [Rule(id="One", keywords=["fix"])])

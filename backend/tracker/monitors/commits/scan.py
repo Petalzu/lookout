@@ -9,10 +9,16 @@ def advance(repo, policy, previous, records, at, budget, *, fetch=True):
     identity = policy.fingerprint
     active: dict[str, Any] = dict(previous) if previous.get('policy') == identity else {}
     if not active or active.get('complete'):
-        tip = repo.fetch(policy.url, policy.ref, depth=policy.fetch_depth, object_format=policy.object_format) if fetch else repo.resolve(policy.ref)
-        start = repo.resolve(policy.window_start)
+        tip = (repo.fetch(policy.url, policy.ref, depth=policy.fetch_depth, object_format=policy.object_format)
+               if fetch else repo.resolve(policy.ref))
+        try:
+            start = repo.resolve(policy.window_start)
+        except GitError as error:
+            if error.code == 'git_failed':
+                raise GitError('window_start_missing') from error
+            raise
         if not repo.is_ancestor(start, tip):
-            raise ValueError('discovery window start is not reachable')
+            raise GitError('window_start_unreachable')
         # A deepened shallow history can reveal commits even when the tip is unchanged.
         if (active.get('history_complete') and active.get('tip') and active.get('start') == start
                 and (active['tip'] == tip or repo.is_ancestor(active['tip'], tip))):

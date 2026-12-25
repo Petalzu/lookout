@@ -17,7 +17,11 @@ A repository requires canonical public HTTPS `url` and `web_url`, an explicit
 `refs/heads/...` ref and full immutable `window_start`. `object_format` supports
 sha1/sha256. The exclusive discovery boundary `window_start` and optional exclusive
 target-analysis boundary `analysis_start` are separate. A branch tip discovers
-candidates; the existing version decision selects a newer release for comparison.
+candidates. The existing version decision selects a newer release for comparison.
+If the branch outgrows `fetch_depth`, check the full start ID and branch before
+increasing depth. `window_start_missing` means Git could not resolve that object.
+`window_start_unreachable` means the fetched history cannot connect it to the tip.
+A larger depth cannot repair a rewritten branch. Review a new window in that case.
 
 Each package selects a configured repository and unique rules, including at least
 one positive rule. Rules support `keywords`, `patterns`, `paths`, `case_sensitive`
@@ -36,7 +40,19 @@ checks that exact tag against the reviewed OID even when `ref` is omitted. All
 visible candidates share the check; a fresh cached result cannot hide a moved tag. A
 different explicit tag leaves the current target unresolved. The upgrade uses its
 own mapping, not the current package's tag. A tag alone never establishes an OID.
-The examples omit mappings pending operator review.
+The shipped examples leave mappings disabled. For example, a lab replay used
+this candidate with the same SPEC revision as the installed 11.1.2 mapping.
+Verify each release, Source0, revision and tag independently before enabling it.
+
+```toml
+[qemu.monitors.commits.mappings."11.1.3"]
+oid = "005c61c0ef6f6ae615283440b4bb7be51b2c6ddd"
+ref = "refs/tags/v11.1.3"
+source_revision = "spec:4b0c482f9da093c9569252f3633c2afb68192317ef1ae7ea97f4f37c9674b962"
+source_url = "https://download.qemu.org/qemu-11.1.3.tar.xz"
+review_url = "https://api.github.com/repos/qemu/qemu/git/tags/34105b228c52e1d1d055003fab74d0503fa4bc37"
+version = 1
+```
 
 Use the existing CLI: `python -m tracker.collector --config CONFIG --db DB --only
 commits` (on one line). The image entrypoint schedules configured policies.
@@ -75,16 +91,17 @@ saved metadata, batch size/bytes and candidate count (at most 1000). Truncation 
 incomplete processing are explicit. Each package batch starts an isolated worker
 only when matching new records. Each record has a separate one-second default
 deadline including IPC and any worker startup. Text and response limits apply
-per record. A failure aborts that package's progress and reaps the worker. Parent-only imports do
-not load in the worker; glob support loads only for path rules. Emulated startup
-can exhaust this budget; a configurable demonstration is not a default-budget pass.
+per record. A failure stops the package's progress and reaps the worker.
+On slow riscv64 emulators, cold startup can exceed one second. For a functional
+run, set `regex_timeout_seconds = 10` under `[commits]` and measure the default
+separately on the deployment host.
 
 Shallow history supports a declared patch window only if no enumerated object is
 a shallow boundary. Negative ancestry additionally needs complete history or a
 proven reverse-ancestor relation. Parent identities come from raw commit headers.
 Budget failures and missing objects never become successful empty evidence.
-Object reads use chunks of up to 128 commits. Combined input or output overflow
-falls back to bounded individual reads. Merges and shallow boundaries retain
+Git reads and single-parent patch comparisons use chunks of up to 128 commits.
+Combined input or output overflow falls back to bounded individual reads. Merges and shallow boundaries retain
 explicit parent comparisons. Within one package batch, membership in a fully
 checked target window proves positive ancestry. Each candidate follows its own
 revert chain. A miss still requires the usual ancestry and patch checks.
@@ -115,10 +132,10 @@ Formats 0/2/3 require the stopped-instance backup/migration procedure in the
 [deployment guide](deployment.md). Migration preserves observations/clocks and
 rolls back on failure. Older binaries require the verified old backup for rollback.
 Strict manifests add JSON fields within format 4; old missing fields read as null.
-Method v3 binds recognized current Source0 tags. Older batches remain readable as
-stale history; their evidence is never reused for a v3 check. Repository backoff
-is scoped to the scan policy: changing the branch, window or budget allows a new
-attempt at the next collection. Package rule failures stay local.
+Method v4 recognizes Git's merge-revert messages and timestamps new analyses
+in the round that checked them. Older batches remain readable as stale history
+until reanalysis. Changing the branch, window or budget resets repository backoff.
+Package rule failures stay local.
 
 ## API, pages and verification
 
@@ -129,6 +146,10 @@ Normal monitor focus/facets support `commits:status`, `commits:repository` and
 return 422 and require page one. `/api/ui/packages/NAME/commits` supplies the shared
 document rendered at `/packages/NAME/commits`. Package details show both targets,
 reasons, evidence, observation times, stale/retained state and revert clues.
+Select a rule or inclusion label to filter. Status matches either release and
+ignores a missing candidate. More appends results with the same filters.
+After a batch change, Reload history starts on page one with those filters.
+Clear filters shows the full published subset.
 
 Summary/history share `check`: configured/status/stale, successful `checked_at`,
 latest `attempted_at`, collection error and analysis failures. Initial errors and

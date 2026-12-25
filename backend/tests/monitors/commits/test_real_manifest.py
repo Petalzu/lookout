@@ -1,8 +1,9 @@
-import base64
 import hashlib
 import json
 import re
 from collections import defaultdict
+
+from tracker.monitors.commits.model import StrictManifest
 
 
 def test_fixed_real_cases_have_disjoint_groups_and_full_identity(cases):
@@ -49,20 +50,10 @@ def test_raw_git_expectations_bind_all_evidence_and_nonempty_negatives(cases):
         if case['expected'] != 'strict_patch_evidence':
             assert manifest is None
             continue
-        assert manifest['version'] == 1
-        assert manifest['candidate']['oid'] == case['candidate']
-        assert [change['oid'] for change in manifest['matches']] == expected['matches']
-        for change in [manifest['candidate'], *manifest['matches']]:
-            assert change['files'] == manifest['candidate']['files']
-            for row in change['files']:
-                assert base64.b64encode(base64.b64decode(row['path_b64'], validate=True)).decode() == row['path_b64']
-                for side in ('before', 'after'):
-                    blob = row[side]
-                    if blob['mode'] == '000000':
-                        assert blob == dict(mode='000000', blob_oid=None, sha256=None)
-                    else:
-                        assert re.fullmatch('[a-f0-9]{40}|[a-f0-9]{64}', blob['blob_oid'])
-                        assert re.fullmatch('[a-f0-9]{64}', blob['sha256'])
+        proof = StrictManifest.model_validate(manifest)
+        assert proof.candidate.oid == case['candidate']
+        assert [change.oid for change in proof.matches] == expected['matches']
+        assert all(change.files == proof.candidate.files for change in proof.matches)
 
 
 def test_llvm_real_riscv_backport_is_conservative_and_in_holdout_group(cases):

@@ -8,6 +8,12 @@ from tracker import state
 from tracker.monitors.commits.model import batch_identity, digest
 from tracker.monitors.version.compare import evaluate
 
+PAGE_SIZE = 20
+
+
+class InvalidCursor(ValueError):
+    pass
+
 
 def _observation(snapshot, name, version, now):
     saved = snapshot.get('commits_batches', {}).get(name, {})
@@ -24,7 +30,7 @@ def _observation(snapshot, name, version, now):
                     attempted_at=attempted, error=error, failures=[])
     changed = (version.source_unavailable or version.identity_conflict
                or any(batch.get(key) != value for key, value in batch_identity(version).items()))
-    expired = state.stale({'fetched_at': batch.get('checked_at')}, now, batch.get('stale_after_seconds', 86400))
+    expired = batch.get('checked_at') and state.stale(batch, now, batch.get('stale_after_seconds', 86400))
     gaps = {None, 'no_candidate_release', 'target_unresolved', 'pending', 'unsupported_commit_shape',
             'association_only', 'shallow_history'}
     failures = sorted({f'{side}: {reason}'
@@ -53,7 +59,8 @@ def _entries(snapshot, batch, selected, stale):
 def project(context):
     batch, repository, check = _observation(context.snapshot, context.name, context.version, context.now)
     if not batch:
-        return dict(check=check, dimensions={}, data=dict(kind='commits', entries=[], selected=0, total=0,
+        dimensions = {'commits:repository': [repository]} if repository else {}
+        return dict(check=check, dimensions=dimensions, data=dict(kind='commits', entries=[], selected=0, total=0,
                     batch_id=None, repository=repository, coverage={}, labels=[], history_url=None))
     entries = _entries(context.snapshot, batch, batch['entries'], check['stale'])
     statuses = sorted({side['status'] for item in entries for side in item['sides'].values()
@@ -66,38 +73,40 @@ def project(context):
                 history_url='/packages/' + quote(context.name, safe='') + '/commits'))
 
 
-def page(snapshot, name, *, cursor=None, per_page=20, status=None, rule=None, now=None):
+def page_cursor(batch_id, offset, status=None, rule=None):
+    signature = digest({'batch': batch_id, 'status': status, 'rule': rule})
+    token = json.dumps({'signature': signature, 'offset': offset}, separators=(',', ':'))
+    return base64.urlsafe_b64encode(token.encode()).decode().rstrip('=')
+
+
+def page(snapshot, name, *, cursor=None, per_page=PAGE_SIZE, status=None, rule=None, now=None):
     if not 1 <= per_page <= 50:
         raise ValueError('per_page must be in 1..50')
     now = now or datetime.now(UTC)
     batch, repository, check = _observation(snapshot, name, evaluate(snapshot, name, now), now)
-    if not batch:
-        if cursor:
-            raise ValueError('Commit batch or filters changed; refresh the first page.')
-        return dict(items=[], total=0, next_cursor=None, batch_id=None, coverage={}, check=check,
-                    repository=repository)
-    signature = digest({'batch': batch['id'], 'status': status, 'rule': rule})
     offset = 0
     if cursor:
         try:
             if len(cursor) > 1024:
                 raise ValueError()
             token = json.loads(base64.urlsafe_b64decode(cursor + '=' * (-len(cursor) % 4)))
-            if not isinstance(token, dict) or set(token) != {'signature', 'offset'} or token['signature'] != signature:
-                raise ValueError()
-            offset = token['offset']
-            if type(offset) is not int or offset < 0:
-                raise ValueError()
+            offset = token.get('offset') if isinstance(token, dict) else None
+            if (not batch or type(offset) is not int or not 0 < offset < len(batch['entries'])
+                    or cursor != page_cursor(batch['id'], offset, status, rule)):
+                raise ValueError
         except ValueError:
-            raise ValueError('Commit batch or filters changed; refresh the first page.') from None
-    items = [entry for entry in sorted(batch['entries'], key=lambda item: item['oid'])
+            raise InvalidCursor('Commit batch or filters changed; refresh the first page.') from None
+    if not batch:
+        return dict(items=[], total=0, next_cursor=None, batch_id=None, coverage={}, check=check,
+                    repository=repository)
+    # The collector publishes candidates in OID order.
+    items = [entry for entry in batch['entries']
              if (status is None or any(side['status'] == status and side.get('reason') != 'no_candidate_release'
                                          for side in entry['sides'].values()))
              and (rule is None or any(reason['rule'] == rule for reason in entry['reasons']))]
     result = _entries(snapshot, batch, items[offset:offset + per_page], check['stale'])
     next_cursor = None
     if offset + per_page < len(items):
-        next_cursor = base64.urlsafe_b64encode(json.dumps({'signature': signature,
-            'offset': offset + per_page}, separators=(',', ':')).encode()).decode().rstrip('=')
+        next_cursor = page_cursor(batch['id'], offset + per_page, status, rule)
     return dict(items=result, total=len(items), next_cursor=next_cursor, batch_id=batch['id'],
                 coverage=batch['coverage'], check=check, repository=repository)

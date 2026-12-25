@@ -1,6 +1,7 @@
 import json
 from datetime import datetime, timedelta
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -13,7 +14,11 @@ from tracker.monitors.commits.collector import collect
 from tracker.monitors.commits.git import GitError, Repository
 from tracker.monitors.commits.model import settings
 from tracker.monitors.commits.scan import advance
+from tracker.monitors.version.compare import evaluate
+from tracker.presentation.commits import history_section
+from tracker.readmodel import commits
 from tracker.readmodel.commits import page
+from tracker.readmodel.monitors import component_ttl
 
 STAMP = '2026-11-06T10:00:00+00:00'
 NEXT = '2026-11-08T10:00:00+00:00'
@@ -27,8 +32,7 @@ def package(config, snapshot, tmp_path, monkeypatch):
     (repo_path / 'file').write_text('one\n')
     base = commit(repo_path, 'base')
     (repo_path / 'file').write_text('two\n')
-    git(repo_path, 'commit', '-qam', 'riscv: fix')
-    fix = git(repo_path, 'rev-parse', 'HEAD')
+    fix = commit(repo_path, 'riscv: fix')
     snapshot['tracks']['binutils']['fetched_at'] = STAMP
     snapshot['specs'] = {'binutils': dict(head=base, fetched_at=STAMP, error=None,
         source_origin={'url': 'https://example.org/spec', 'branch': 'main'}, native_query=dict(spec_sha256='a' * 64, context={'resolver': 6}),
@@ -104,6 +108,7 @@ def test_real_collector_storage_and_upgrade_eligibility(package, monkeypatch, re
     result = collect(config, db, repositories={'fixture': repo}, now=at)
     assert state.read(db) == result
     batch = result['commits_batches']['binutils']['active']
+    assert not state.stale(result['components']['commits:package:binutils'], datetime.fromisoformat(at), 60)
     assert batch['source_identity']['name'] == 'binutils'
     assert batch['selected'] == batch['total'] == 1
     current = batch['entries'][0]['sides']['current']
@@ -123,18 +128,36 @@ def test_identical_replay_is_a_noop_and_a_fresh_side_keeps_its_time(package):
     assert second['commits_batches']['binutils']['active']['entries'][0]['sides']['current']['checked_at'] == saved['checked_at']
 
 
-def test_pages_bind_filters_and_exact_batch(package):
+def test_second_round_dates_new_evidence_without_redating_cached_results(package):
+    config, db, repo, _, fix = package
+    (repo.path / 'other').write_text('next')
+    second = commit(repo.path, 'riscv: second')
+    collect(config, db, repositories={'fixture': repo}, now=STAMP)
+    later = '2026-11-06T10:01:00+00:00'
+    result = collect(config, db, repositories={'fixture': repo}, now=later)
+    batch = result['commits_batches']['binutils']['active']
+    assert {item['oid']: item['sides']['current']['checked_at'] for item in batch['entries']} == {fix: STAMP, second: later}
+    assert batch['checked_at'] == STAMP
 
+
+def test_pages_bind_filters_and_exact_batch(package):
     config, db, repo, _, fix = package
     result = collect(config, db, repositories={'fixture': repo})
     batch = result['commits_batches']['binutils']['active']
-    second = {**batch['entries'][0], 'oid': 'f' * 40}
-    batch['entries'].append(second)
-    first = page(result, 'binutils', per_page=1)
-    assert first['next_cursor']
-    assert page(result, 'binutils', per_page=1, cursor=first['next_cursor'])['items'][0]['oid'] == 'f' * 40
-    with pytest.raises(ValueError, match='filters changed'):
-        page(result, 'binutils', cursor=first['next_cursor'], rule='other')
+    batch['entries'].extend({**batch['entries'][0], 'oid': f'{index:040x}'} for index in range(20))
+    batch['entries'].sort(key=lambda entry: entry['oid'])
+    batch['total'] = batch['selected'] = 21
+    state.commit(db, result, previous=state.read_cached(db))
+    with ProjectedClient(create_app(db)) as client:
+        detail = client.get('/api/ui/packages/binutils').json()
+        section = next(item for item in detail['sections'] if item['id'] == 'commits')
+        first = page(result, 'binutils')
+        assert parse_qs(urlsplit(section['more']).query) == {'cursor': [first['next_cursor']]}
+        changed = {'cursor': first['next_cursor'], 'rule': 'other'}
+        assert client.get('/api/v2/packages/binutils/commits', params=changed).status_code == 422
+        restart = client.get('/api/ui/packages/binutils/commits', params=changed).json()
+        assert restart['entries'][0]['heading'][-1]['href'] == '/packages/binutils/commits?rule=other'
+    assert [item['oid'] for item in page(result, 'binutils', cursor=first['next_cursor'])['items']] == [fix]
     batch['id'] = 'changed'
     with pytest.raises(ValueError, match='filters changed'):
         page(result, 'binutils', cursor=first['next_cursor'])
@@ -144,14 +167,12 @@ def test_pages_bind_filters_and_exact_batch(package):
 
 
 def test_new_candidate_and_failure_retain_only_same_target(package, monkeypatch):
-
     config, db, repo, _, fix = package
     config['commits']['batch_size'] = 2  # Both the refresh and the unseen candidate must run.
     first = collect(config, db, repositories={'fixture': repo}, now=STAMP)
     saved = first['commits_batches']['binutils']['active']['entries'][0]['sides']['current']
     (repo.path / 'file').write_text('third\n')
-    git(repo.path, 'commit', '-qam', 'riscv: later')
-    new = git(repo.path, 'rev-parse', 'HEAD')
+    new = commit(repo.path, 'riscv: later')
     original = collector.analyze
 
     def failed(*args, **kwargs):
@@ -177,7 +198,6 @@ def test_new_candidate_and_failure_retain_only_same_target(package, monkeypatch)
 
 
 def test_permanent_failure_does_not_starve_unseen_candidate(package, monkeypatch):
-
     config, db, repo, _, _ = package
     (repo.path / 'other').write_text('another')
     commit(repo.path, 'riscv: other')
@@ -242,12 +262,15 @@ def test_repository_retry_is_scoped_to_the_policy_that_failed(package):
     before_retry = '2026-11-06T10:01:00+00:00'
     assert collect(config, db, repositories={'fixture': repo}, now=before_retry) == first
 
-    policy['ref'] = 'refs/heads/also-missing'
-    changed = collect(config, db, repositories={'fixture': repo}, now=before_retry)
-    check = changed['components']['commits:fixture']
-    assert check['error'] and check['attempted_at'] == before_retry and check['failures'] == 1
+    start = policy['window_start']
+    git(repo.path, 'branch', 'old', start)
+    for ref, boundary, error in [('main', 'e' * 40, 'window_start_missing'), ('old', fix, 'window_start_unreachable')]:
+        policy.update(ref='refs/heads/' + ref, window_start=boundary)
+        changed = collect(config, db, repositories={'fixture': repo}, now=before_retry)
+        check = changed['components']['commits:fixture']
+        assert check['error'] == error and check['attempted_at'] == before_retry and check['failures'] == 1
 
-    policy['ref'] = 'refs/heads/main'
+    policy.update(ref='refs/heads/main', window_start=start)
     recovered = collect(config, db, repositories={'fixture': repo}, now=before_retry)
     check = recovered['components']['commits:fixture']
     assert check['error'] is None and check['fetched_at'] == before_retry
@@ -414,7 +437,6 @@ def test_rule_failure_is_local_to_one_package(package, monkeypatch):
 
 
 def test_retained_commit_filter_is_the_same_evidence_as_detail(package):
-
     config, db, repo, _, _ = package
     result = collect(config, db, repositories={'fixture': repo})
     result['commits_batches']['binutils']['active']['entries'][0]['sides']['current']['retained'] = True
@@ -439,7 +461,6 @@ def strict_package(package):
 
 
 def test_strict_manifest_round_trips_storage_api_and_document(strict_package):
-
     config, db, repo, _, fix = strict_package
     result = collect(config, db, repositories={'fixture': repo})
     batch = result['commits_batches']['binutils']['active']
@@ -469,7 +490,6 @@ def test_strict_manifest_round_trips_storage_api_and_document(strict_package):
 
 
 def test_strict_manifest_failure_retention_and_target_identity(strict_package, monkeypatch):
-
     config, db, repo, _, fix = strict_package
     first = collect(config, db, repositories={'fixture': repo}, now=STAMP)
     saved = first['commits_batches']['binutils']['active']['entries'][0]['sides']['current']
@@ -487,7 +507,7 @@ def test_strict_manifest_failure_retention_and_target_identity(strict_package, m
     assert current['strict_manifest'] is None
 
 
-@pytest.mark.parametrize('previous_method', [1, 2])
+@pytest.mark.parametrize('previous_method', [1, 2, 3])
 def test_old_method_manifest_is_readable_but_not_reused(strict_package, monkeypatch, previous_method):
     config, db, repo, _, _ = strict_package
     with monkeypatch.context() as previous:
@@ -514,10 +534,6 @@ def test_old_method_manifest_is_readable_but_not_reused(strict_package, monkeypa
 
 @pytest.mark.parametrize('condition', ['not_configured', 'pending', 'repo_error', 'package_error'])
 def test_history_without_batch_shares_summary_check_and_attempt(package, condition):
-    from tracker.monitors.version.compare import evaluate
-    from tracker.presentation.commits import history_section
-    from tracker.readmodel import commits
-
     _, db, _, _, _ = package
     snapshot = state.read(db)
     now = datetime.fromisoformat(STAMP)
@@ -542,12 +558,8 @@ def test_history_without_batch_shares_summary_check_and_attempt(package, conditi
         commits.page(snapshot, 'binutils', cursor='old-cursor', now=now)
 
 
-@pytest.mark.parametrize('condition', ['ok', 'error', 'expired', 'input_changed'])
+@pytest.mark.parametrize('condition', ['ok', 'error', 'expired', 'input_changed', 'partial'])
 def test_history_with_batch_shares_summary_check_times_and_staleness(package, condition):
-    from tracker.monitors.version.compare import evaluate
-    from tracker.presentation.commits import history_section
-    from tracker.readmodel import commits
-
     config, db, repo, _, _ = package
     observed = datetime.fromisoformat(STAMP)
     seeded = state.read(db)
@@ -555,6 +567,8 @@ def test_history_with_batch_shares_summary_check_times_and_staleness(package, co
     state.commit(db, seeded, previous=state.read_cached(db))
     # Expire commit evidence while source/upstream facts and release eligibility stay fixed.
     config['commits']['stale_after_seconds'] = 7200
+    if condition == 'partial':
+        config['packages']['binutils']['monitors']['commits']['mappings'].clear()
     snapshot = collect(config, db, repositories={'fixture': repo}, now=STAMP)
     assert snapshot['commits_batches']['binutils']['active']['target_version'] is None
     if condition == 'error':
@@ -568,11 +582,12 @@ def test_history_with_batch_shares_summary_check_times_and_staleness(package, co
     page = commits.page(snapshot, 'binutils', now=now)
     assert page['check'] == summary['check']
     assert page['check']['status'] == condition
-    assert page['check']['checked_at'] == STAMP
+    assert page['check']['checked_at'] == (None if condition == 'partial' else STAMP)
     assert page['check']['attempted_at'] == (NEXT if condition == 'error' else STAMP)
     assert page['check']['configured']
-    assert page['check']['stale'] == (condition != 'ok')
-    assert all(item['stale'] == (condition != 'ok') for item in page['items'])
+    assert component_ttl(snapshot, 'commits:fixture') == component_ttl(snapshot, 'commits:package:binutils') == 7200
+    assert page['check']['stale'] == (condition not in ('ok', 'partial'))
+    assert all(item['stale'] == page['check']['stale'] for item in page['items'])
     rendered = history_section('binutils', page).model_dump_json()
     assert condition.replace('_', ' ').title() in rendered
     if condition == 'error':

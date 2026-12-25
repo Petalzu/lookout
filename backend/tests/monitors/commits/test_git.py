@@ -1,4 +1,3 @@
-
 import pytest
 
 from tests.helpers.git import commit, git, init
@@ -66,9 +65,7 @@ def test_utf8_control_character_and_hash_named_paths_are_preserved(history):
 
 
 def test_sha256_object_format_is_not_truncated(tmp_path):
-    git(tmp_path, 'init', '-q', '--object-format=sha256')
-    git(tmp_path, 'config', 'user.name', 'Fixture')
-    git(tmp_path, 'config', 'user.email', 'fixture@example.org')
+    init(tmp_path, object_format='sha256')
     (tmp_path / 'file').write_text('sha256')
     commit(tmp_path, 'sha256')
     repo = Repository(tmp_path)
@@ -153,9 +150,12 @@ def test_batch_records_match_individual_raw_objects(tmp_path, algorithm):
     values = [first, second, empty, side, git(tmp_path, 'rev-parse', 'HEAD')]
     individual = Repository(tmp_path)
     expected = [individual.read_commit(value) for value in values]
-    assert list(Repository(tmp_path).read_commits(values)) == expected
-    (tmp_path / '.git' / 'shallow').write_text(second + '\n')
-    assert list(Repository(tmp_path).read_commits(values)) == expected
+    for shallow in (False, True):
+        if shallow:
+            (tmp_path / '.git' / 'shallow').write_text(second + '\n')
+        repo = Repository(tmp_path)
+        assert list(repo.read_commits(values, patches=True)) == expected
+        assert [repo.patch_id(oid) for oid in values] == [individual.patch_id(oid) for oid in values]
 
 
 def test_batch_limits_fall_back_only_for_combined_io(history):

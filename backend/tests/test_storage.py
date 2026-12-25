@@ -1,25 +1,12 @@
 """Real SQLite transactions, migration equivalence and row-sized updates."""
 from contextlib import closing
 from copy import deepcopy
-import json
 import sqlite3
 
 import pytest
 
+from tests.helpers.storage import legacy, rows
 from tracker import state, storage
-
-
-def legacy(db, snapshot, stamp=None):
-    with closing(sqlite3.connect(db)) as conn, conn:
-        conn.execute('CREATE TABLE snapshot (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)')
-        conn.execute('INSERT INTO snapshot VALUES (1, ?)', (json.dumps(snapshot),))
-        conn.execute('CREATE TABLE snapshot_clock (id INTEGER PRIMARY KEY, revision TEXT, build_checked_at TEXT)')
-        conn.execute('INSERT INTO snapshot_clock VALUES (1, ?, ?)', ('old', stamp))
-
-
-def rows(db):
-    with closing(sqlite3.connect(db)) as conn:
-        return {tuple(row[:3]): tuple(row[3:]) for row in conn.execute('SELECT * FROM snapshot_records')}
 
 
 def test_migration_preserves_observations_and_is_idempotent(tmp_path, snapshot):

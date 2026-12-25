@@ -18,7 +18,7 @@ from tracker.monitors.issues import VERSION_ISSUES, Issue, observation_label
 from tracker.monitors.requires import model as requirements
 from tracker.monitors.source import release as source_release
 from tracker.monitors.version import compare as version_status
-from tracker.readmodel import activity
+from tracker.readmodel import activity, commits
 
 
 def observed_at(observations):
@@ -86,8 +86,9 @@ def component_ttl(snapshot, key):
     """
     upstream = snapshot.get('stale_after_seconds', 86400)
     obs = snapshot.get('obs_stale_after_seconds', upstream)
-    if key.startswith('github:'):
-        return snapshot.get('components', {}).get(key, {}).get('stale_after_seconds', 1800)
+    if key.startswith(('github:', 'commits:')):
+        default = 1800 if key.startswith('github:') else 86400
+        return snapshot.get('components', {}).get(key, {}).get('stale_after_seconds', default)
     if key == 'nvchecker':
         return upstream
     if key.startswith('build_history:'):
@@ -408,12 +409,15 @@ def registry(snapshot):
     saved = snapshot.get('monitor_catalog', {})
     ids = set(saved)
     ids.difference_update(monitor_model.CORE_IDS)
-    from tracker.readmodel import commits
-    return (*CORE, *((Monitor('commits', 'Commits', 'commits', commits.project),)
-                    if snapshot.get('commits_batches') else ()), *((Monitor('github', 'GitHub', 'activity', activity.project),) if snapshot.get('github_repositories') else ()), *(Monitor(mid, observation_label(mid, saved[mid]['title']),
-                            'requires' if mid == 'requires' else 'evidence',
-                            requires if mid == 'requires' else partial(evidence, monitor_id=mid))
-                    for mid in sorted(ids)))
+    modules = list(CORE)
+    if snapshot.get('commits_batches'):
+        modules.append(Monitor('commits', 'Commits', 'commits', commits.project))
+    if snapshot.get('github_repositories'):
+        modules.append(Monitor('github', 'GitHub', 'activity', activity.project))
+    return (*modules, *(Monitor(mid, observation_label(mid, saved[mid]['title']),
+                               'requires' if mid == 'requires' else 'evidence',
+                               requires if mid == 'requires' else partial(evidence, monitor_id=mid))
+                        for mid in sorted(ids)))
 
 
 def summary(result, *, focused=False):

@@ -1,7 +1,6 @@
 """Validated policy and immutable identities for commit collection."""
 import base64
 import binascii
-import hashlib
 import json
 import re
 import unicodedata
@@ -11,10 +10,11 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 from tracker.monitors.schedule import Schedule
+from tracker.monitors.source.release import commit_hash
 
 CommitStatus = Literal['original_reachable', 'strict_patch_evidence', 'backport_needs_review',
                        'no_evidence_in_range', 'unknown']
-METHOD_VERSION = 3
+METHOD_VERSION = 4
 STRICT_MANIFEST_VERSION = 1
 STRICT_FILE_LIMIT = 256
 STRICT_PATH_BYTES = 4096
@@ -22,8 +22,8 @@ STRICT_MANIFEST_BYTES = 65536
 
 
 def digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'),
-                                     ensure_ascii=True, allow_nan=False).encode()).hexdigest()
+    from tracker.monitors.model import fingerprint
+    return fingerprint(value)
 
 
 def json_size(value):
@@ -32,7 +32,7 @@ def json_size(value):
 
 
 def complete_oid(value):
-    if not isinstance(value, str) or not re.fullmatch(r'(?:[a-f0-9]{40}|[a-f0-9]{64})', value):
+    if not commit_hash(value):
         raise ValueError('a complete lowercase Git object ID is required')
     return value
 

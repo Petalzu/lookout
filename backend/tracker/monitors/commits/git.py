@@ -14,6 +14,8 @@ from pathlib import Path
 
 from tracker.monitors.commits.model import https_url, oid
 
+_DIFF_FLAGS = ('--no-ext-diff', '--no-textconv', '--no-renames', '--binary')
+
 
 class GitError(Exception):
     def __init__(self, code):
@@ -191,32 +193,34 @@ class Repository:
             raise GitError('commit_limit')
         return [oid(value) for value in result]
 
-    def read_commits(self, values):
+    def read_commits(self, values, *, patches=False):
         """Amortize process startup while retaining per-object limits and the bounded cache."""
         for chunk in batched(values, 128):
             # Pin hits in this chunk before inserting misses can evict them.
             hits = {value: self._commit_cache[value] for value in chunk if value in self._commit_cache}
             missing = [oid(value) for value in chunk if value not in hits]
-            if len(missing) > 1:
-                try:
+            try:
+                if len(missing) > 1:
                     self._prefetch(missing)
-                except GitError as error:
-                    # Combined IO may overflow even though every single read fits.
-                    if error.code not in ('input_limit', 'output_limit'):
-                        raise
+                if patches:
+                    self._prefetch_patches(chunk)
+            except GitError as error:
+                # Combined IO may overflow even though every single read fits.
+                if error.code not in ('input_limit', 'output_limit'):
+                    raise
             for value in chunk:
                 if self.deadline is not None and time.monotonic() >= self.deadline:
                     raise GitError('batch_timeout')
                 yield hits.get(value) or self.read_commit(value)
 
-    def _prefetch(self, values):
-        def batch(ids, *args):
-            code, output = self._execute(args, ''.join(value + '\n' for value in ids).encode())
-            if code:
-                raise GitError('git_failed')
-            return output
+    def _batch(self, values, *args):
+        code, output = self._execute(args, ''.join(value + '\n' for value in values).encode())
+        if code:
+            raise GitError('git_failed')
+        return output
 
-        raw = BytesIO(batch(values, 'cat-file', '--batch'))
+    def _prefetch(self, values):
+        raw = BytesIO(self._batch(values, 'cat-file', '--batch'))
         records = {}
         for value in values:
             fields = raw.readline().split()
@@ -236,7 +240,7 @@ class Repository:
         values = [value for value in values if len(records[value]['parents']) == 1]
         if not values or not self.range_complete(values):
             return
-        changed = batch(values, 'diff-tree', '--stdin', '-r', '--always', '--no-renames', '--raw', '-z')
+        changed = self._batch(values, 'diff-tree', '--stdin', '-r', '--always', '--no-renames', '--raw', '-z')
         fields = iter(changed.split(b'\0'))
         header = next(fields)
         for value in values:
@@ -301,6 +305,31 @@ class Repository:
             raise GitError('invalid_commit_time') from error
         return dict(oid=value, parents=parents, subject=subject, body=body.lstrip('\n'), committed_at=committed_at)
 
+    def _prefetch_patches(self, values):
+        # Keep explicit parent diffs for shallow boundaries. A batch can include
+        # extra unlabelled fragments, so cache only the first result for each requested OID.
+        pending = {value: None for value in values if value not in self._patch_cache
+                   and value in self._commit_cache and len(self._commit_cache[value]['parents']) == 1}
+        if len(pending) < 2 or not self.range_complete(pending):
+            return
+        patches = self._batch(pending, 'diff-tree', '--stdin', '-r', '-p', *_DIFF_FLAGS)
+        for line in self._patch_ids(patches):
+            patch, value = line.split()
+            if value in pending:
+                self._remember_patch(value, patch)
+                del pending[value]
+
+    def _patch_ids(self, patch):
+        code, output = self._execute(('patch-id', '--stable'), patch)
+        if code:
+            raise GitError('patch_id_failed')
+        return output.decode('ascii').splitlines()
+
+    def _remember_patch(self, value, result):
+        if len(self._patch_cache) >= 4096:
+            self._patch_cache.pop(next(iter(self._patch_cache)))
+        self._patch_cache[value] = result
+
     def patch_id(self, value):
         if self.deadline is not None and time.monotonic() >= self.deadline:
             raise GitError('batch_timeout')
@@ -309,15 +338,10 @@ class Repository:
         parents = self.read_commit(oid(value))['parents']
         if len(parents) != 1:
             return None
-        patch = self.run('diff', '--no-ext-diff', '--no-textconv', '--no-renames',
-                         '--binary', parents[0], value, '--')
-        code, output = self._execute(('patch-id', '--stable'), patch)
-        if code:
-            raise GitError('patch_id_failed')
-        result = output.split()[0].decode() if output.split() else None
-        if len(self._patch_cache) >= 4096:
-            self._patch_cache.pop(next(iter(self._patch_cache)))
-        self._patch_cache[value] = result
+        patch = self.run('diff', *_DIFF_FLAGS, parents[0], value, '--')
+        lines = self._patch_ids(patch)
+        result = lines[0].split()[0] if lines else None
+        self._remember_patch(value, result)
         return result
 
     def fetch(self, url, ref, *, depth=2048, object_format='sha1'):

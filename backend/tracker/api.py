@@ -17,6 +17,7 @@ from tracker.monitors.commits.model import CommitStatus, StrictManifest
 from tracker.monitors.model import RawFinding
 from tracker.monitors.requires.model import RequirementAssessment
 from tracker.presentation import activity as activity_presentation
+from tracker.presentation import commits as commits_presentation
 from tracker.presentation import navigation as presentation_navigation
 from tracker.presentation import pages as presentation_pages
 from tracker.presentation.model import DetailDocument, DocumentTheme, ListingDocument, Section
@@ -706,27 +707,30 @@ def create_app(db=None):
             return activity_presentation.restart(name, kind)
         return activity_presentation.section(name, kind, history)
 
-    def commits_history(name, cursor, status, rule, per_page=20):
+    def commits_history(name, cursor, status, rule, per_page=commits.PAGE_SIZE):
         snap, index, _ = data()
         find_package(name, index)
-        try:
-            return commits.page(snap, name, cursor=cursor, per_page=per_page, status=status, rule=rule)
-        except ValueError as error:
-            raise HTTPException(422, str(error)) from None
+        return commits.page(snap, name, cursor=cursor, per_page=per_page, status=status, rule=rule)
 
     @app.get('/api/v2/packages/{name}/commits', response_model=CommitPage)
     def package_commits(name: str, cursor: str | None = None,
-                        per_page: Annotated[int, Query(ge=1, le=50)] = 20,
+                        per_page: Annotated[int, Query(ge=1, le=50)] = commits.PAGE_SIZE,
                         status: CommitStatus | None = None,
                         rule: Annotated[str | None, Query(min_length=1, max_length=64)] = None):
-        return commits_history(name, cursor, status, rule, per_page)
+        try:
+            return commits_history(name, cursor, status, rule, per_page)
+        except commits.InvalidCursor as error:
+            raise HTTPException(422, str(error)) from None
 
     @app.get('/api/ui/packages/{name}/commits', response_model=Section)
     def commits_document(name: str, cursor: str | None = None,
                          status: CommitStatus | None = None,
                          rule: Annotated[str | None, Query(min_length=1, max_length=64)] = None):
-        from tracker.presentation.commits import history_section
-        return history_section(name, commits_history(name, cursor, status, rule), status=status, rule=rule)
+        try:
+            history = commits_history(name, cursor, status, rule)
+        except commits.InvalidCursor:
+            history = None
+        return commits_presentation.history_section(name, history, status=status, rule=rule)
 
     @app.get('/api/ui/theme', response_model=DocumentTheme)
     def document_theme():

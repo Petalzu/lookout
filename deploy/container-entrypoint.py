@@ -21,6 +21,7 @@ API_PORT = os.environ.get("API_PORT", "18731")
 sys.path.insert(0, f"{APP}/backend")
 from tracker.monitors import runner as monitor
 from tracker.monitors.build import obs
+from tracker.monitors.commits import model as commits
 from tracker.monitors.github import model as github
 from tracker.monitors.source import git as spec_git
 from tracker.monitors.version import nvchecker as nv
@@ -151,7 +152,6 @@ def main():
             policies = {**obs.polling(config), "upstreams": nv.polling(config)}
             if github.settings(config).repositories:
                 policies['github'] = github.polling(config, authenticated=bool(os.environ.get('LOOKOUT_GITHUB_TOKEN')))
-            from tracker.monitors.commits import model as commits
             if commits.package_policies(config):
                 policies['commits'] = commits.polling(config)
             monitors = monitor.settings(config)

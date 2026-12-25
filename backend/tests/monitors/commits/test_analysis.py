@@ -164,6 +164,17 @@ def test_verified_association_revert_chains_are_target_history_clues(tmp_path, k
         assert linked in result['matches'] and result['strict_manifest'] is None
 
 
+def test_merge_revert_is_a_clue_only_in_the_target_history(tmp_path):
+    repo, base, fix = histories(tmp_path)
+    git(tmp_path, 'checkout', '-qb', 'release', base)
+    git(tmp_path, 'merge', '--no-ff', '--no-edit', fix)
+    merge = git(tmp_path, 'rev-parse', 'HEAD')
+    git(tmp_path, 'revert', '-m', '1', '--no-edit', merge)
+    target = git(tmp_path, 'rev-parse', 'HEAD')
+    assert analyze(repo, merge, target)['reverts'] == [target]
+    assert analyze(repo, merge, merge)['reverts'] == []
+
+
 def test_unrelated_reverts_and_other_branches_are_not_reported(tmp_path):
     repo, base, fix = histories(tmp_path)
     git(tmp_path, 'revert', '--no-edit', fix)

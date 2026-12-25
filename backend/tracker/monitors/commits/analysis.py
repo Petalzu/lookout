@@ -74,8 +74,8 @@ def _files(repo, value):
 
 def _revert_chain(reverts, affected):
     chain = []
-    for value, reverted in reverts.items():
-        if reverted in affected:
+    for value, reverted in reverts:
+        if reverted in affected and (not chain or chain[-1] != value):
             chain.append(value)
             affected.add(value)
     return chain
@@ -104,22 +104,21 @@ def analyze(repo, candidate, target, *, history_limit=2000, history_start=None, 
         elif repo.is_shallow() and history_start is None:
             result['reason'] = 'shallow_history'
             return result
-        try:
+        if cached:
+            history = cached[0]
+            history_complete = True
+        else:
             if history_start and not repo.is_ancestor(history_start, target):
                 result['reason'] = 'analysis_range_unreachable'
                 return result
             history = repo.commits(target, exclude=history_start, limit=history_limit)
-        except GitError as error:
-            result['reason'] = error.code
-            return result
-        history_complete = repo.range_complete(history)
-        result['coverage'].update(checked=0, complete=False)
+            history_complete = repo.range_complete(history)
         strict = _files(repo, candidate) if not reachable else None
         patch = repo.patch_id(candidate) if strict else None
         associations = set()
         verified: StrictManifest | None = None
-        reverts = {}
-        for commit in repo.read_commits(history):
+        reverts = []
+        for commit in repo.read_commits(history, patches=bool(patch)):
             value = commit['oid']
             if not reachable and value != candidate:
                 body = commit['subject'] + '\n' + commit['body']
@@ -137,14 +136,16 @@ def analyze(repo, candidate, target, *, history_limit=2000, history_start=None, 
                             raise GitError('strict_manifest_limit') from error
                     else:
                         associations.add(value)
-            for match in re.findall(r'This reverts commit ([a-f0-9]{40}|[a-f0-9]{64})\.', commit['body']):
-                reverts[value] = match
+            # Git adds ", reversing ..." instead of a period for a merge revert.
+            for match in re.findall(r'^This reverts commit ([a-f0-9]{40}|[a-f0-9]{64})(?:\.|, reversing\b)',
+                                    commit['body'], re.MULTILINE):
+                reverts.append((value, match))
             result['coverage']['checked'] += 1
         result['coverage']['complete'] = history_complete
         matched = [change.oid for change in verified.matches] if verified else []
         result['strict_manifest'] = verified.model_dump() if verified else None
         if histories is not None and history_complete and target == key[0] and key not in histories:
-            histories[key] = (frozenset(history), reverts)
+            histories[key] = (dict.fromkeys(history), reverts)
         result['reverts'] = _revert_chain(reverts, {candidate, *matched, *associations})
         if reachable:
             return result

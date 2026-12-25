@@ -22,7 +22,7 @@ from tracker.monitors.commits.model import (
     settings,
     source_binding,
 )
-from tracker.monitors.commits.rules import RuleError, RuleWorker, match_rules
+from tracker.monitors.commits.rules import RuleWorker, match_rules
 from tracker.monitors.commits.scan import advance
 from tracker.monitors.source.release import pinned_revision, pinned_tag, primary_source_url
 from tracker.monitors.version.compare import evaluate
@@ -211,7 +211,7 @@ def build_batch(binding, policy, options, scan, records, previous_evidence: dict
             if target is None:
                 result = _unknown('no_candidate_release' if side == 'upgrade' and not version.upgrading else 'target_unresolved')
             elif error or key in scheduled:
-                checked = _refresh(repo, repository, item['oid'], target, error, saved, scan['observed_at'], histories)
+                checked = _refresh(repo, repository, item['oid'], target, error, saved, at, histories)
                 evidence[key] = result = dict(checked, attempted_at=at, target=target, candidate=item['oid'])
             else:
                 result = (dict(saved, retained=True) if key in queued else saved) if saved else _unknown('pending')
@@ -232,7 +232,7 @@ def build_batch(binding, policy, options, scan, records, previous_evidence: dict
                  web_url=repository.web_url, input_key=input_key,
                  repository=policy.repository, targets=targets, scan_tip=scan.get('tip'),
                  rule_digest=rule_digest, selected=len(entries), total=total_matches,
-                 status='partial' if pending else 'ok', checked_at=scan.get('observed_at'),
+                 status='partial' if pending else 'ok',
                  attempted_at=at, entries=entries, coverage={'complete': bool(matching_complete and scan.get('history_complete')),
                  'matching_processed': len(progress['ids']), 'scanned': scanned,
                  'start': scan.get('start'), 'tip': scan.get('tip'), 'truncated': len(entries) != total_matches})
@@ -295,7 +295,8 @@ def collect(config, db, *, repositories=None, now=None):
                     scan['repository_url'] = policy.url
                     records[identity] = current_records
                     scans[identity] = {'active': scan}
-                    components[component_key] = dict(attempted_at=at, fetched_at=scan['observed_at'], error=None)
+                    lifetime = {'stale_after_seconds': options.stale_after_seconds}
+                    components[component_key] = dict(lifetime, attempted_at=at, fetched_at=scan['observed_at'], error=None)
                     for name in ordered_packages:
                         package = packages[name]
                         if package.repository != identity:
@@ -307,11 +308,11 @@ def collect(config, db, *, repositories=None, now=None):
                                 evidence.get(name, {}), repo, at, batches.get(name, {}).get('rules'))
                             evidence[name] = package_evidence
                             batches[name] = dict(active=batch, rules=rule_progress)
-                            components[package_component] = dict(attempted_at=at, error=None)
-                        except (GitError, RuleError, ValueError) as error:
-                            components[package_component] = dict(attempted_at=at,
-                                error=getattr(error, 'code', type(error).__name__))
-            except (GitError, RuleError, ValueError) as error:
+                            components[package_component] = state.success({}, lifetime, at)
+                        except (GitError, OSError, ValueError) as error:
+                            reason = getattr(error, 'code', type(error).__name__)
+                            components[package_component] = state.failure(lifetime, reason, at)
+            except (GitError, OSError, ValueError) as error:
                 failures = component.get('failures', 0) + 1
                 retry = started + timedelta(seconds=polling(config).delay(failures))
                 components[component_key] = dict(component, attempted_at=at, failures=failures,

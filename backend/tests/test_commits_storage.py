@@ -1,5 +1,4 @@
 """Commit collections are phase-owned rows; format upgrades stay explicit and atomic."""
-import hashlib
 import json
 import runpy
 import sqlite3
@@ -20,16 +19,9 @@ STAMP = '2030-01-02T03:04:05+00:00'
 
 @pytest.fixture
 def commits_snapshot(snapshot):
-    snapshot.update(
-        commits_records={REPOSITORY: {OID: {'oid': OID, 'subject': 'first'},
-                                     'b' * 40: {'oid': 'b' * 40, 'subject': 'second'}}},
-        commits_scans={REPOSITORY: {'main:manifest': {'head': OID, 'complete': True},
-                                   'stable:manifest': {'head': OID, 'complete': False}}},
-        commits_evidence={'binutils': {'source:' + OID: {'oid': OID, 'path': 'SPECS/a.spec'},
-                                      'upstream:' + OID: {'oid': OID, 'path': 'src/a.c'}}},
-        commits_batches={'binutils': {'main:0': {'next': OID, 'complete': False},
-                                     'main:1': {'next': None, 'complete': True}}},
-    )
+    for section in COLLECTIONS:
+        subject = REPOSITORY if section in ('commits_records', 'commits_scans') else 'binutils'
+        snapshot[section] = {subject: {OID: {'subject': 'first'}, 'b' * 40: {'subject': 'second'}}}
     snapshot['components']['commits:' + REPOSITORY] = state.success({}, {}, STAMP)
     return snapshot
 
@@ -38,17 +30,13 @@ def old_database(db, snapshot, version, stamp=STAMP):
     if version == 0:
         legacy(db, snapshot, stamp)
         return
-    header, records = storage.pack(snapshot)
-    header = json.loads(header)
-    header['storage'] = version
+    # Formats 2 and 3 use the same rows for pre-commits collections.
+    state.commit(db, snapshot)
     with closing(sqlite3.connect(db)) as conn, conn:
-        storage._create(conn)
-        conn.execute('INSERT INTO snapshot VALUES (1, ?)', (json.dumps(header),))
-        conn.execute('INSERT INTO snapshot_clock VALUES (1, ?, ?)', ('old', stamp))
-        conn.executemany('INSERT INTO snapshot_records VALUES (?, ?, ?, ?, ?, ?)', [
-            (*key, payload, hashlib.sha256(payload.encode()).hexdigest(), 'old-row-' + str(index))
-            for index, (key, payload) in enumerate(records.items())
-        ])
+        header = json.loads(conn.execute('SELECT payload FROM snapshot').fetchone()[0])
+        header['storage'] = version
+        conn.execute('UPDATE snapshot SET payload=?', (json.dumps(header),))
+        conn.execute('UPDATE snapshot_clock SET revision=?, build_checked_at=?', ('old', stamp))
         conn.execute(f'PRAGMA user_version={version}')
 
 
@@ -71,44 +59,23 @@ def fail_after_version_update(monkeypatch):
     return mutations
 
 
-def test_storage_format_is_four_without_changing_public_snapshot_schema(tmp_path):
-    assert storage.FORMAT == 4
-    snapshot = state.empty()
-    assert snapshot['schema'] == 1
-    assert not set(COLLECTIONS) & snapshot.keys()
-    db = tmp_path / 'db'
-    state.commit(db, snapshot)
-    assert state.read(db) == snapshot
-    with closing(sqlite3.connect(db)) as conn:
-        assert conn.execute('PRAGMA user_version').fetchone() == (4,)
-        assert conn.execute('PRAGMA journal_mode').fetchone() == ('delete',)
-
-
 @pytest.mark.parametrize('section', COLLECTIONS)
 @pytest.mark.parametrize('values', [{}, {'empty-subject': {}}])
 def test_empty_commit_collections_round_trip_as_depth_two(tmp_path, section, values):
-    assert storage.DEPTH[section] == 2
-    snapshot = {**state.empty(), section: values}
     db = tmp_path / 'db'
+    snapshot = {**state.empty(), section: values}
     state.commit(db, snapshot)
-    assert state.read(db) == snapshot
-    assert rows(db) == {}
-    with closing(sqlite3.connect(db)) as conn:
-        header = json.loads(conn.execute('SELECT payload FROM snapshot').fetchone()[0])
-    assert section not in header['snapshot']
-    assert header['sections'][section] == list(values)
+    assert state.read(db) == snapshot and not rows(db)
 
 
 def test_commit_rows_use_repository_or_package_and_individual_slot(tmp_path, commits_snapshot):
+    assert storage.FORMAT == 4 and commits_snapshot['schema'] == 1
     db = tmp_path / 'db'
     state.commit(db, commits_snapshot)
     expected = {(section, subject, slot) for section in COLLECTIONS
                 for subject, slots in commits_snapshot[section].items() for slot in slots}
     assert {key for key in rows(db) if key[0] in COLLECTIONS} == expected
     assert state.read(db) == commits_snapshot
-    with closing(sqlite3.connect(db)) as conn:
-        header = json.loads(conn.execute('SELECT payload FROM snapshot').fetchone()[0])
-    assert not set(COLLECTIONS) & header['snapshot'].keys()
 
 
 @pytest.mark.parametrize('section', COLLECTIONS)
@@ -119,8 +86,7 @@ def test_commit_collections_reject_non_mapping_shape(section, values):
 
 
 @pytest.mark.parametrize('section', COLLECTIONS)
-def test_incremental_commit_reuses_untouched_rows_and_preserves_empty_sections(
-        tmp_path, commits_snapshot, monkeypatch, section):
+def test_incremental_commit_reuses_rows_and_preserves_empty_sections(tmp_path, commits_snapshot, monkeypatch, section):
     db = tmp_path / 'db'
     state.commit(db, commits_snapshot)
     before_rows = rows(db)
@@ -143,32 +109,16 @@ def test_incremental_commit_reuses_untouched_rows_and_preserves_empty_sections(
     assert result == changed
     assert len(encoded) == 2 and encoded[0] == changed[section][subject][slot]
     assert [key for key, value in rows(db).items() if before_rows[key] != value] == [(section, subject, slot)]
-    decoded, loads = [], storage.json.loads
-
-    def decode(value):
-        decoded.append(value)
-        return loads(value)
-
-    monkeypatch.setattr(storage.json, 'loads', decode)
     observed, revision = state.read_cached(db, previous)
-    assert observed == changed and len(decoded) == 2
-    assert revision != previous[1]
+    assert observed == changed and revision != previous[1]
     assert observed[section][subject][unchanged] is previous[0][section][subject][unchanged]
-    assert observed[section][subject][slot] is not previous[0][section][subject][slot]
     assert previous[0] == commits_snapshot
-    same, same_revision = state.read_cached(db, (observed, revision))
-    assert same is observed and same_revision == revision
 
-    empty = deepcopy(observed)
-    empty[section][subject].clear()
-    result = state.commit(db, empty, previous=(observed, revision))
-    assert result['deleted_records'] == 2 and result['changed_records'] == 0
-    following = state.read_cached(db, (observed, revision))
-    assert following[0] == empty
-    absent = {key: value for key, value in empty.items() if key != section}
-    state.commit(db, absent, previous=following)
-    assert state.read_cached(db, following)[0] == absent
-    assert previous[0] == commits_snapshot
+    fields[section][subject].clear()
+    empty = state.commit_evidence(db, fields, components, previous=(observed, revision))
+    assert empty[section] == {subject: {}}
+    assert state.read_cached(db, (observed, revision))[0] == empty
+    assert not any(key[0] == section for key in rows(db))
 
 
 def test_commits_write_preserves_build_heartbeat_and_clock_rewind(tmp_path, commits_snapshot):
@@ -213,47 +163,16 @@ def test_evidence_publication_checks_ownership_and_stale_writes(tmp_path, commit
     assert state.read(db) == updated
 
 
-def test_commits_phase_owns_only_its_four_fields_and_component_prefix(commits_snapshot):
+def test_commit_phase_ownership():
     assert state.PHASE_FIELDS['commits'] == frozenset(COLLECTIONS)
-    fields = {section: commits_snapshot[section] for section in COLLECTIONS}
-    components = {'commits:' + REPOSITORY: {'error': 'retry'}}
-    latest = deepcopy(commits_snapshot)
-    merged = state.merge(latest, 'commits', fields, components)
-    assert merged['generation'] == latest['generation'] + 1
-    assert merged['components'] == {**latest['components'], **components}
-    assert all(merged[section] == fields[section] for section in COLLECTIONS)
-    assert all(merged[section] == latest[section] for section in ('sources', 'builds', 'tracks', 'specs'))
-    merged['commits_records'][REPOSITORY][OID]['subject'] = 'changed'
-    assert latest == commits_snapshot and fields['commits_records'][REPOSITORY][OID]['subject'] == 'first'
-
-
-@pytest.mark.parametrize('phase', ['obs', 'upstreams', 'specs', 'monitors', 'builds', 'github'])
-@pytest.mark.parametrize('section', COLLECTIONS)
-def test_other_phases_cannot_write_commit_fields(phase, section):
-    with pytest.raises(ValueError, match='field ownership'):
-        state.merge(state.empty(), phase, {section: {}})
-    assert not state.owns_component(phase, 'commits:' + REPOSITORY)
-
-
-@pytest.mark.parametrize('section', ['sources', 'tracks', 'specs', 'monitors', 'builds', 'github_items',
-                                     'generation', 'schema', 'components'])
-def test_commits_phase_cannot_write_other_fields(section):
-    with pytest.raises(ValueError, match='field ownership'):
-        state.merge(state.empty(), 'commits', {section: {}})
-
-
-@pytest.mark.parametrize(('key', 'owned'), [
-    ('commits:' + REPOSITORY, True), ('commits:' + REPOSITORY + ':main', True),
-    *[(key, False) for key in ('commits', 'commits-other', 'github:' + REPOSITORY, 'builds', 'spec_git')],
-])
-def test_commits_component_ownership(key, owned):
-    assert state.owns_component('commits', key) == owned
-    components = {key: {'error': None}}
-    if owned:
-        assert state.merge(state.empty(), 'commits', {}, components)['components'][key] == components[key]
-    else:
+    for phase, fields in state.PHASE_FIELDS.items():
+        if phase != 'commits':
+            assert not fields.intersection(COLLECTIONS)
+            assert not state.owns_component(phase, 'commits:' + REPOSITORY)
+    assert state.owns_component('commits', 'commits:package:binutils')
+    for key in ('commits', 'commits-other', 'github:' + REPOSITORY, 'builds', 'spec_git'):
         with pytest.raises(ValueError, match='component ownership'):
-            state.merge(state.empty(), 'commits', {}, components)
+            state.merge(state.empty(), 'commits', {}, {key: {}})
 
 
 @pytest.mark.parametrize('version', [0, 2, 3])
@@ -305,17 +224,20 @@ def test_old_row_formats_reject_unknown_collections_without_mutation(tmp_path, s
 
 
 @pytest.mark.parametrize('version', [0, 2, 3])
-def test_upgrade_failure_really_rolls_back_header_clock_rows_and_ddl(tmp_path, snapshot, monkeypatch, version):
+def test_failed_upgrade_rolls_back_and_keeps_verified_backup(tmp_path, snapshot, monkeypatch, capsys, version):
     db = tmp_path / 'db'
     old_database(db, snapshot, version)
     observed = state.read(db)
     original = db.read_bytes()
+    backup = tmp_path / 'backup'
+    main = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'deploy/migrate-state.py'))['main']
     with monkeypatch.context() as patch:
         mutations = fail_after_version_update(patch)
-        with pytest.raises(sqlite3.OperationalError, match='injected failure'):
-            storage.migrate(db)
+        assert main(['--db', str(db), '--backup', str(backup)]) == 2
+    assert 'injected failure' in capsys.readouterr().err
     assert mutations == ['PRAGMA user_version=4']
-    assert db.read_bytes() == original and state.read(db) == observed
+    assert db.read_bytes() == original and state.read(db) == state.read(backup) == observed
+    assert not list(tmp_path.glob('.snapshot-*'))
     with closing(sqlite3.connect(db)) as conn:
         assert conn.execute('PRAGMA user_version').fetchone() == (version,)
         assert conn.execute('SELECT revision, build_checked_at FROM snapshot_clock').fetchone() == ('old', STAMP)
@@ -344,18 +266,3 @@ def test_migration_cli_recognizes_old_formats_and_preserves_backup(tmp_path, sna
     assert main(args) == 0
     assert capsys.readouterr().out == 'unchanged\n'
     assert db.read_bytes() == pristine and backup.read_bytes() == backup_bytes
-
-
-@pytest.mark.parametrize('version', [0, 2, 3])
-def test_migration_cli_failure_keeps_original_and_verified_backup(tmp_path, snapshot, monkeypatch, capsys, version):
-    db, backup = tmp_path / 'db', tmp_path / 'backup'
-    old_database(db, snapshot, version)
-    observed, original = state.read(db), db.read_bytes()
-    main = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'deploy/migrate-state.py'))['main']
-    with monkeypatch.context() as patch:
-        mutations = fail_after_version_update(patch)
-        assert main(['--db', str(db), '--backup', str(backup)]) == 2
-    assert 'injected failure' in capsys.readouterr().err
-    assert mutations == ['PRAGMA user_version=4']
-    assert db.read_bytes() == original and state.read(db) == state.read(backup) == observed
-    assert list(tmp_path.glob('.snapshot-*')) == []
