@@ -13,13 +13,15 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from tracker import build_identity, state
+from tracker.monitors.commits.model import CommitStatus, StrictManifest
 from tracker.monitors.model import RawFinding
 from tracker.monitors.requires.model import RequirementAssessment
 from tracker.presentation import activity as activity_presentation
+from tracker.presentation import commits as commits_presentation
 from tracker.presentation import navigation as presentation_navigation
 from tracker.presentation import pages as presentation_pages
 from tracker.presentation.model import DetailDocument, DocumentTheme, ListingDocument, Section
-from tracker.readmodel import activity
+from tracker.readmodel import activity, commits
 from tracker.readmodel import monitors as monitor_views
 from tracker.readmodel import snapshot as view
 from tracker.readmodel.cache import ProjectionCache
@@ -149,6 +151,7 @@ class BuildStatusOption(BaseModel):
 
 # Facts and display documents are separate projections of the same snapshot.
 class ObservationCheck(BaseModel):
+    configured: bool | None = None
     status: str
     stale: bool
     checked_at: str | None = None
@@ -317,24 +320,91 @@ class ActivitySummary(BaseModel):
     labels: list[MaintenanceLabel]
 
 
+class CommitTarget(BaseModel):
+    oid: str
+    version: str | None
+    revision: str
+    mapping_version: int
+    ref: str | None = None
+    source_url: str | None
+    review_url: str | None
+    side: Literal['current', 'upgrade']
+    source_kind: Literal['upstream']
+
+
+class CommitReason(BaseModel):
+    rule: str
+    field: str
+    fragment: str
+    path: str | None
+
+
+class CommitSide(BaseModel):
+    status: CommitStatus
+    reason: str | None
+    matches: list[str]
+    reverts: list[str]
+    strict_manifest: StrictManifest | None = None
+    coverage: dict[str, Any]
+    checked_at: str | None
+    attempted_at: str | None = None
+    retained: bool = False
+    error: str | None = None
+    target: CommitTarget | None
+    key: str
+
+
+class CommitEntry(BaseModel):
+    oid: str
+    subject: str
+    committed_at: str | None
+    url: str
+    reasons: list[CommitReason]
+    reasons_truncated: bool = False
+    sides: dict[Literal['current', 'upgrade'], CommitSide]
+    stale: bool = False
+
+
+class CommitSummary(BaseModel):
+    kind: Literal['commits']
+    history_url: str | None = None
+    entries: list[CommitEntry]
+    selected: int
+    total: int
+    batch_id: str | None
+    repository: str | None
+    coverage: dict[str, Any]
+    labels: list[MaintenanceLabel]
+
+
+class CommitPage(BaseModel):
+    check: ObservationCheck
+    repository: str | None
+    coverage: dict[str, Any] = Field(default_factory=dict)
+    items: list[CommitEntry]
+    total: int
+    next_cursor: str | None
+    batch_id: str | None
+
+
 class MonitorDescription(BaseModel):
     id: str
     title: str
-    kind: Literal['source', 'version', 'build', 'evidence', 'requires', 'activity']
+    kind: Literal['source', 'version', 'build', 'evidence', 'requires', 'activity', 'commits']
 
 
 class MonitorSummary(BaseModel):
     id: str
     title: str
     check: ObservationCheck
-    data: Annotated[SourceSummary | VersionSummary | BuildSummary | EvidenceSummary | RequiresSummary | ActivitySummary, Field(discriminator='kind')]
+    data: Annotated[SourceSummary | VersionSummary | BuildSummary | EvidenceSummary | RequiresSummary | ActivitySummary | CommitSummary, Field(discriminator='kind')]
 
 
 class MonitorObservation(BaseModel):
     id: str
     title: str
     check: ObservationCheck
-    data: Annotated[SourceObservation | VersionObservation | BuildObservation | EvidenceObservation | RequiresObservation | ActivitySummary, Field(discriminator='kind')]
+    data: Annotated[SourceObservation | VersionObservation | BuildObservation | EvidenceObservation | RequiresObservation | ActivitySummary | CommitSummary, Field(discriminator='kind')]
 
 
 class PackageData[Observation: MonitorSummary | MonitorObservation](BaseModel):
@@ -372,6 +442,7 @@ class MonitoredList(BaseModel):
     buildsystems: dict[str, int]
     maintenance_labels: dict[str, int]
     requires_counts: dict[str, int]
+    commits_counts: dict[str, dict[str, int]] = Field(default_factory=dict)
     version_signals: dict[str, int]
     build_statuses: dict[str, list[BuildStatusOption]]
     check_statuses: dict[str, int]
@@ -550,7 +621,7 @@ def create_app(db=None):
                 page=filters.page, per_page=filters.per_page,
                 search=search,
                 pagination_scope=(snap['generation'], pagination_scope) if pagination_scope is not None else None,
-                findings_only=bool(focused and focused['kind'] in ('evidence', 'requires') and section == 'results'))
+                findings_only=bool(focused and focused['kind'] in ('evidence', 'requires', 'commits') and section == 'results'))
         except ValueError as error:
             raise HTTPException(422, str(error)) from None
         if document:
@@ -635,6 +706,31 @@ def create_app(db=None):
                 raise
             return activity_presentation.restart(name, kind)
         return activity_presentation.section(name, kind, history)
+
+    def commits_history(name, cursor, status, rule, per_page=commits.PAGE_SIZE):
+        snap, index, _ = data()
+        find_package(name, index)
+        return commits.page(snap, name, cursor=cursor, per_page=per_page, status=status, rule=rule)
+
+    @app.get('/api/v2/packages/{name}/commits', response_model=CommitPage)
+    def package_commits(name: str, cursor: str | None = None,
+                        per_page: Annotated[int, Query(ge=1, le=50)] = commits.PAGE_SIZE,
+                        status: CommitStatus | None = None,
+                        rule: Annotated[str | None, Query(min_length=1, max_length=64)] = None):
+        try:
+            return commits_history(name, cursor, status, rule, per_page)
+        except commits.InvalidCursor as error:
+            raise HTTPException(422, str(error)) from None
+
+    @app.get('/api/ui/packages/{name}/commits', response_model=Section)
+    def commits_document(name: str, cursor: str | None = None,
+                         status: CommitStatus | None = None,
+                         rule: Annotated[str | None, Query(min_length=1, max_length=64)] = None):
+        try:
+            history = commits_history(name, cursor, status, rule)
+        except commits.InvalidCursor:
+            history = None
+        return commits_presentation.history_section(name, history, status=status, rule=rule)
 
     @app.get('/api/ui/theme', response_model=DocumentTheme)
     def document_theme():

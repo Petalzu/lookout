@@ -106,7 +106,16 @@ class ContainerTests(unittest.TestCase):
              patch.object(entrypoint.threading, 'Thread', Thread), \
              patch.object(entrypoint.os, 'makedirs'), patch.object(entrypoint.signal, 'signal'):
             entrypoint.main()
-        self.assertIn((entrypoint.periodic, ('monitors', Schedule(30, 60, 300))), jobs)
+            self.assertIn((entrypoint.periodic, ('monitors', Schedule(30, 60, 300))), jobs)
+            jobs.clear()
+            config['monitors'] = {'enabled': []}
+            config['commits'] = {'repositories': {'repo': {'url': 'https://example.org/upstream.git',
+                'web_url': 'https://example.org/upstream', 'window_start': 'a' * 40}}}
+            config['packages'] = {'package': {'monitors': {'commits': {'repository': 'repo',
+                'rules': [{'id': 'arch', 'keywords': ['riscv']}]}}}}
+            entrypoint.main()
+        self.assertIn((entrypoint.periodic, ('commits', Schedule(3600))), jobs)
+        self.assertNotIn('monitors', [args[0] for _, args in jobs])
 
     def test_image_healthcheck_command_uses_runtime_host(self):
         line = next(line.strip() for line in (ROOT / 'Containerfile').read_text().splitlines()
